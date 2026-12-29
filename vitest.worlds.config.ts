@@ -1,0 +1,22 @@
+import { defineConfig } from 'vitest/config';
+import { CORTICO_ALIAS, decodeFileUrlIds } from './vitest.shared.ts';
+
+// Run bundled World regressions against the framework pinned by this application.
+export default defineConfig({
+  plugins: [decodeFileUrlIds],
+  resolve: { alias: CORTICO_ALIAS },
+  test: {
+    include: [
+      'packages/cortico-world-desktop-pet/tests/**/*.test.ts',
+      'packages/cortico-world-opencode/tests/**/*.test.ts',
+    ],
+    exclude: ['**/tests/cua/e2e/**', '**/node_modules/**'],
+    env: { CORTICO_LANGUAGE: 'zh' },
+    testTimeout: 20000,
+    // a busy Windows runner takes longer than the 1 s default to reach what a poll waits for
+    expect: { poll: { timeout: 10_000 } },
+    pool: 'forks',
+    maxWorkers: 2,
+    minWorkers: 1,
+  },
+});

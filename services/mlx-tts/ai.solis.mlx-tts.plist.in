@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>ai.solis.mlx-tts</string>
+  <key>ProgramArguments</key><array>
+    <string>__PYTHON__</string>
+    <string>__WORKER__</string>
+  </array>
+  <key>WorkingDirectory</key><string>__WORKDIR__</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>SOLIS_SUPPORT</key><string>__SUPPORT_DIR__</string>
+    <key>SOLIS_MLX_MODEL</key><string>__MODEL_DIR__</string>
+    <key>SOLIS_MLX_PORT</key><string>9882</string>
+    <key>SOLIS_MLX_SPEED</key><string>1.08</string>
+    <key>SOLIS_MLX_LOG</key><string>__LOG_DIR__/worker.log</string>
+    <key>SOLIS_FFMPEG</key><string>__FFMPEG__</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>__LOG_DIR__/worker.stdout.log</string>
+  <key>StandardErrorPath</key><string>__LOG_DIR__/worker.stderr.log</string>
+</dict></plist>

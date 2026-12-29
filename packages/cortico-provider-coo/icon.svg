@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Solis">
+  <title>Solis</title>
+  <rect width="256" height="256" rx="56" fill="#EEF4FC"/>
+  <path fill="#1E2942" d="M167 166.5A64 64 0 0 1 92 92a64 64 0 1 0 75 74.5Z"/>
+  <path fill="#5C9CE6" d="M174 62l7.5 21.5L203 91l-21.5 7.5L174 120l-7.5-21.5L145 91l21.5-7.5L174 62Z"/>
+  <circle cx="195" cy="133" r="6.5" fill="#8FBDF2"/>
+</svg>

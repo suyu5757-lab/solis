@@ -1,0 +1,3348 @@
+/**
+ * DesktopPetWorld: the pet on the desktop as a World.
+ *
+ * Output goes through four tools that drive the pet page (bubble, options, going somewhere,
+ * expressions and motions). Input arrives as events: speech heard through the pet window's
+ * microphone (transcribed in this process by FunASR's SenseVoice or by Whisper, or by Windows' own recognizer), typed text, answers to `pet_ask`, and touches
+ * (poke, petting, being thrown). The page reports what actually happened; receipts and
+ * events state only that.
+ *
+ * Processes owned here: the page server (always, while mounted), the pet window (when
+ * `window.enabled`) and the system recognizer's helper (voice input on, engine `system`). FunASR and
+ * Whisper run in this process once their model is downloaded.
+ *
+ * Two languages are read at each use: the model-text language for what the bot reads, and the app
+ * language (`DesktopPetWorldOptions.language`) for what the person reads: the pages' text (the
+ * snapshot carries it, so the pages follow a change within PREFS_SYNC_MS), status lines, voice
+ * hints, the default name for the person, and which recognizer and recognition language voice
+ * input uses by default. The console's text follows the console request's language.
+ */
+import type { spawn } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import type {
+  BlobInput, EventEnvelope, Logger, OutputTap, RunPhase, SourceMapSpan, ToolCallContext, ToolDef, ToolOutcome, TriggerMode, World, WorldWebUiDecl,
+  WorldEnvPromptValue, WorldEnvPromptVars, WorldHost, WorldLamp, WorldPanelDecl, WorldStreamSocket,
+} from 'cortico/core/types.ts';
+import { digestText } from 'cortico/core/evidence.ts';
+import { nowIso, shortTime } from 'cortico/core/util.ts';
+import { LANGUAGES, type Language } from 'cortico/core/language.ts';
+import type { DeepPartial } from 'cortico/world.ts';
+import { CuaDriver, type CuaDriverOptions } from './cua/driver.ts';
+import {
+  DESKTOP_PET_ID, MAX_HOVER_BUTTONS, PET_ACTIONS, SCALE_MAX, SCALE_MIN, SELF_KEYS, TOUCH_KINDS, USER_MAX, asrEngineFor, desktopPetConfigGroups, directSettings,
+  hoverButtonList, selfAdjustMode, speechFor, touchWakes,
+  type AsrEngine, type DesktopPetConfigSection, type MicMode, type PetSkin, type PetTheme, type RoamMode, type SelfKey,
+} from './config.ts';
+import { capFor, cutChars, petText, type PetText } from './i18n/index.ts';
+import { SpeechText, speechTextSteps } from './speech/index.ts';
+import { PetServer, type PageMessage } from './server.ts';
+import type { GuestOrder } from './guest.ts';
+import { StatusTracker, type DescribeTool } from './status.ts';
+import { WindowHost, resolveHostCommand } from './window-host.ts';
+import { RuntimeStore, type ModelSpec } from './runtime/store.ts';
+import { SENSEVOICE, SherpaAsr, WHISPER, type SherpaModelKind, type SherpaModule, type SherpaState } from './asr/sherpa.ts';
+import { SystemRecognizer, systemRecognizerSupported, type SystemRecognizerState, type SystemSentence } from './asr/system-recognizer.ts';
+import { Packer, Segmenter, rmsDb, type SegmentConfig, type SegmentSink, type Utterance } from './asr/segmenter.ts';
+import { comboLabel, hotkeyBadge, hotkeyLabel, parseHotkey, splitTaps, watchHotkey, type KeyWatcher } from './asr/hotkey.ts';
+import { joinSpeech, looksHallucinated, type TranscribeResult } from './asr/result.ts';
+import { toSimplified } from './asr/simplify.ts';
+import { attachFallbackExpressions, estimateSeconds, inferFallbackExpression, parseActions, parseScript, parseScriptWithSpans, vocabChange, vocabTable, type Beat, type BeatSpan, type VocabWord } from './script.ts';
+import { ActivityGroup, ChatSockets, SELF_TYPE, assistantReplyFromEvent, chatHistory, chatItem, chatRefs, type ChatFigure } from './chat.ts';
+import { ASK_OPTION_MAX, petToolDecls } from './tools.ts';
+import { COO, figurePacks, lookOf, modelName, nameIn, packFor, type FigurePack, type MoveTarget, type PackScan } from './packs.ts';
+import { moveChange, moveTable, readMove } from './moves.ts';
+import { Cua, type CuaInputAuthorization, type CuaInputGrantRequest } from './cua/cua.ts';
+import { CUA_OFF_TOOL_DECLS } from './cua/tools.ts';
+import type { Answer } from './cua/engine-ipc.ts';
+import { PackImporter } from './pack-import.ts';
+import { dressTable, planSettings, type SettingChange } from './self.ts';
+import { MODEL_TEXT, type ModelLanguage, type ModelText } from './model-text.ts';
+
+type GuideChoiceSnapshot = {
+  options: Array<Pick<PetDialogChoice, 'icon' | 'motion'>>;
+  more?: { options: Array<Pick<PetDialogChoice, 'icon' | 'motion'>> };
+};
+
+const GUIDE_LANGUAGE_NAMES: Readonly<Record<Language, string>> = {
+  zh: 'Simplified Chinese',
+  'zh-Hant': 'Traditional Chinese',
+  en: 'English',
+  ja: 'Japanese',
+  ko: 'Korean',
+  fr: 'French',
+  de: 'German',
+  'es-419': 'Latin American Spanish',
+  'pt-BR': 'Brazilian Portuguese',
+  it: 'Italian',
+  ru: 'Russian',
+};
+const GUIDE_PERSONA_NAMES: Readonly<Record<string, string>> = {
+  coo: 'Coo',
+  grail: 'Grail',
+  forge: 'Forge',
+  heart: 'Heart',
+  winter: 'Winter',
+  whale: 'the whale',
+};
+const GUIDE_ROAM_MEANINGS: Readonly<Record<NonNullable<PetDialogChoice['motion']>, string>> = {
+  still: 'Coo stays still',
+  walk: 'Coo strolls now and then',
+  run: 'Coo runs back and forth',
+};
+const GUIDE_WAKE_MEANINGS = [
+  'does not wake on pet touches',
+  'wakes on pokes',
+  'wakes on all pet touches',
+] as const;
+
+function snapshotGuideChoices(input: PetDialogInput | undefined): GuideChoiceSnapshot | undefined {
+  if (input?.kind !== 'choices') return undefined;
+  const snapshot = (choice: PetDialogChoice): Pick<PetDialogChoice, 'icon' | 'motion'> => ({
+    ...(choice.icon?.startsWith('persona_') ? { icon: choice.icon } : {}),
+    ...(choice.motion === undefined ? {} : { motion: choice.motion }),
+  });
+  return {
+    options: input.options.map(snapshot),
+    ...(input.more ? { more: { options: input.more.options.map(snapshot) } } : {}),
+  };
+}
+
+function guideChoiceMeaning(step: string, index: number, input?: GuideChoiceSnapshot): string | undefined {
+  const options = input ? [...input.options, ...(input.more?.options ?? [])] : [];
+  const option = options[index];
+  if (step === 'language' && input && !input.more && input.options.length === LANGUAGES.length) {
+    const language = LANGUAGES[index];
+    return language ? 'the app language is ' + GUIDE_LANGUAGE_NAMES[language] : undefined;
+  }
+  if (step === 'persona-pick') {
+    const id = option?.icon?.startsWith('persona_') ? option.icon.slice('persona_'.length) : undefined;
+    const name = id ? GUIDE_PERSONA_NAMES[id] : undefined;
+    return name ? "Coo's persona is " + name : undefined;
+  }
+  if (step === 'roam' && option?.motion) return GUIDE_ROAM_MEANINGS[option.motion];
+  if (step === 'wake' && input && !input.more && input.options.length === GUIDE_WAKE_MEANINGS.length) {
+    return GUIDE_WAKE_MEANINGS[index];
+  }
+  return undefined;
+}
+
+/** The console panels, titled in `language`. */
+function desktopPetPanelDecls(language: Language = 'zh'): WorldPanelDecl[] {
+  const p = petText(language).console.panels;
+  return [
+    { id: 'pet', ...p.pet, getMethods: ['state'] },
+    { id: 'voice', ...p.voice, getMethods: ['state'] },
+  ];
+}
+
+/** The culture of Windows' speech recognizer preferred for each app language, where its language has more than one. */
+const SYSTEM_CULTURES: Readonly<Record<string, string>> = {
+  zh: 'zh-CN', 'zh-Hant': 'zh-TW', en: 'en-US', fr: 'fr-FR', de: 'de-DE', 'es-419': 'es-MX', 'pt-BR': 'pt-BR', it: 'it-IT', ru: 'ru-RU', ja: 'ja-JP', ko: 'ko-KR',
+};
+
+const WEB_DIR = fileURLToPath(new URL('../web/', import.meta.url));
+const SPEECH_DATA = fileURLToPath(new URL('./speech/data/', import.meta.url));
+/** The environment prompt template of each model-text language; English falls back to Chinese while its file is missing. */
+const ENV_PROMPT_FILES: Record<ModelLanguage, string> = {
+  zh: fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url)),
+  en: fileURLToPath(new URL('./ENV_PROMPT.en.md', import.meta.url)),
+};
+
+const ENV_PROMPT_DIGESTS: Record<ModelLanguage, string> = {
+  zh: '588af2d97dfa9de38909470768005e333d612ab398bf9b2b91d045b3dc7c415c',
+  en: 'eb555270d94baa487f82424c8b7b4ce2f22005d867d09de89a0bc2cce10755a1',
+};
+
+export const DESKTOP_PET_TRUSTED_TEMPLATE_DIGESTS: readonly string[] = Object.values(ENV_PROMPT_DIGESTS);
+
+const PACK_PROMPT_DIGESTS = new Set([
+  '5a957ce5fe90f29fa0c026031f5980a157ac8cfcb050a004cbebf7ad355c6133',
+  'a697de3bc0f85e5e87032970d823f165533c41ff170251006ce16d53104cb246',
+  '1886ee017df8548461e67f022dece8c3e2db717061383f2d64a5d3ed953a8782',
+]);
+
+function promptValue(text: string, verified: boolean): WorldEnvPromptValue {
+  return { text, ...(verified && text ? { sourceMapSpans: [{ start: 0, end: text.length, digest: digestText(text), origin: 'core-generated' }] } : {}) };
+}
+
+/** Longest `pet_quiet`: a quiet that outlasts a day is a setting, which `pet_set` changes. */
+const QUIET_MAX_MIN = 24 * 60;
+const FRAME_MS = 20;
+const SAMPLE_RATE = 16_000;
+const WALK_TIMEOUT_MS = 30_000;
+/** Touches of one kind closer than this are reported as one event with a count. */
+const TOUCH_MERGE_MS = 2500;
+/** Shorter merge window when real-time emotional touch voice is enabled for low-latency feedback. */
+const TOUCH_MERGE_REALTIME_MS = 600;
+/** How long a confirmation bubble waits for an answer. */
+const CONFIRM_TIMEOUT_MS = 60_000;
+/** History events read per chat page load; the page asks for the ones before by cursor. */
+const CHAT_PAGE_EVENTS = 300;
+/** A message from the chat page: text cut to this, up to IMAGES_MAX images of at most IMAGE_MAX_BYTES each, as the console World takes them. */
+const CHAT_TEXT_MAX = 4000;
+const IMAGES_MAX = 8;
+const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+/** How often config edits from the console reach the pages: short enough that the size slider moves the pet with it. */
+const PREFS_SYNC_MS = 150;
+/** Talk-key polling interval: well under the shortest key tap. */
+const HOTKEY_POLL_MS = 30;
+/**
+ * A microphone the talk key opened (`asr.mic.openOnPress`) closes this long after the key goes up,
+ * so a press right after a release finds it open. The end of speech does not wait on it: the
+ * segmenter is flushed when the key goes up, and frames that arrive later are not used.
+ */
+const MIC_RELEASE_MS = 500;
+
+/**
+ * Run controls an embedding app lends the pet's menu. Each button shows only when its control is
+ * lent: pause/resume needs `isPaused` and `setPaused`, settings `openSettings`, the power button
+ * `quit`. Without any the menu header shows only the avatar and the name.
+ */
+export interface PetBotControls {
+  isPaused?(): boolean;
+  setPaused?(paused: boolean): void;
+  openSettings?(): void;
+  /** Shows the app's computer-use switch together with what turning it on risks; while computer use is off, `pet_cua_open_settings` calls it. */
+  openCuaSettings?(): void;
+  /** Shows the chat page; the bubble's expand button carries its draft there. */
+  openChat?(): void;
+  /** Shows the embedding app's own dress page; the menu's 「装扮」 then opens it instead of the pet's dress window. */
+  openDress?(): void;
+  quit?(): void;
+  /** The power button's label, e.g. "Quit Coopanion", read when the menu opens. */
+  quitLabel?: string | (() => string);
+  /** Runs the embedding app's introduction again (the console's `pet.guide` panel method). */
+  guide?(): void;
+}
+
+/**
+ * One step of a conversation an embedding app holds through the pet's bubble (`dialog`): Coo says
+ * `text`, then shows `input`, if any, in the same bubble. `step` draws progress dots, `closable`
+ * a close button.
+ */
+export interface PetDialog {
+  text: string;
+  /** Words in `text` drawn in the theme color, such as a name said for the first time. */
+  marks?: string[];
+  /** Expressions and motions (vocabulary words) played as the line starts. */
+  actions?: string[];
+  step?: [number, number];
+  closable?: boolean;
+  input?: PetDialogInput;
+}
+
+/**
+ * - `buttons`: a row of buttons, answered with the index; a button's `hover` is the label it shows while pointed at or
+ *   focused. `keys` shows a key cap above them, pressed `taps` times over and over, the last press held (a talk key
+ *   tapped, then held).
+ * - `choices`: cards to try out before `confirm`, each with an optional level tag, a small `note` under its label, and icon (a web/ui.js
+ *   `ICONS` name, or `image`, a `data:image/…` URL such as a service's logo); a card's `line` is typed when it is picked and
+ *   its `motion` played (standing still, strolling, running about) until another is picked, and its `actions` (vocabulary
+ *   words) once. A card's `skin` dresses the body in it while the card is picked, and stays on when it is the answer;
+ *   closing the step puts the body back as the config has it. A card's `tint` (light and dark theme), or else the eye colour of
+ *   its skin's Coo palette, colours its icon.
+ *   `list` lays the cards out one per row; `hint` is a line beside the confirm button with `mark`, a word in it, drawn
+ *   after the `icon` of that name. `more` is a last card that,
+ *   clicked, unfolds its `options` after the others in place; the answer's index counts on through them, and a `value`
+ *   among them shows them from the start.
+ * - `text`: a text box answered with the text; `secret` hides what is typed, `suggestions` are offered
+ *   as the person types, `link` opens a page in the browser, `alt` is a second way out, answered as `{ alt: true }`.
+ * - `progress`: a bar the app moves with `update({ progress })`; it ends when the app closes it.
+ */
+export type PetDialogInput =
+  | { kind: 'buttons'; options: Array<{ label: string; primary?: boolean; hover?: string }>; keys?: string; taps?: number }
+  | { kind: 'choices'; options: PetDialogChoice[]; more?: { label: string; icon?: string; image?: string; options: PetDialogChoice[] }; value?: number; confirm: string; list?: boolean; hint?: { text: string; mark: string; icon: string } }
+  | { kind: 'text'; submit: string; placeholder?: string; value?: string; secret?: boolean; maxLength?: number; suggestions?: string[]; link?: { label: string; url: string }; alt?: string }
+  | { kind: 'progress'; label?: string };
+export type PetDialogChoice = {
+  label: string; level?: string; note?: string; icon?: string; image?: string; line?: string; motion?: 'still' | 'walk' | 'run';
+  actions?: string[]; skin?: Partial<PetSkin>; tint?: { light: string; dark: string };
+};
+
+/**
+ * How a step ended: a button or card (`index`), typed text, the text box's `alt`, the close
+ * button, the line read to the end with nothing to answer (`done`, also a progress step the app
+ * closed), or no pet page to show it on.
+ */
+export type PetDialogAnswer =
+  | { index: number } | { text: string } | { alt: true } | { closed: true } | { done: true } | { unavailable: true };
+
+/** What the app changes on a step while it is up: the line, and a progress step's bar (0–1, or null while there is no telling). */
+export interface PetDialogUpdate {
+  text?: string;
+  progress?: number | null;
+}
+
+export interface PetDialogHandle {
+  readonly answer: Promise<PetDialogAnswer>;
+  update(patch: PetDialogUpdate): void;
+  /** Takes the step off the bubble; an unanswered one resolves `done`. */
+  close(): void;
+}
+
+/**
+ * How a confirmation ended: one of the choices (`always` only when three were offered), closed, no answer in time,
+ * or no pet page to ask on.
+ */
+export type ConfirmResult = 'yes' | 'always' | 'no' | 'dismissed' | 'timeout' | 'unavailable';
+
+export interface DesktopPetTouchEvent {
+  kind: string;
+  count: number;
+  woke: boolean;
+  crashed: boolean;
+  zone?: string;
+  sensitivity?: 'normal' | 'sensitive' | 'high';
+  sensitive?: boolean;
+  durationMs?: number;
+  shaken?: boolean;
+  perch?: string;
+  localVoice?: boolean;
+}
+
+export interface DesktopPetTouchDecision {
+  /** Overrides `localVoice` suppression to wake the LLM immediately for this touch. */
+  wakeNow?: boolean;
+  /** Trigger mode used when waking the LLM (defaults to `'debounce'`). */
+  wakeTrigger?: 'debounce' | 'flush';
+  /** Prevents default config-based waking when real-time touch voice already handled the interaction. */
+  suppressBaseWake?: boolean;
+  /** Archives non-waking touches (`deliver: false`) instead of queuing them as `piggyback`. */
+  archiveOnly?: boolean;
+}
+
+export interface DesktopPetWorldOptions {
+  cfg: DesktopPetConfigSection;
+  timezone: string;
+  persist: (patch: DeepPartial<DesktopPetConfigSection>) => void;
+  runtimesRoot: () => string;
+  modelsDir: () => string;
+  /** Downloads; tests pass a local stand-in. */
+  fetchImpl?: typeof fetch;
+  /** Loads sherpa-onnx; tests pass a fake recognizer. */
+  loadSherpa?: () => SherpaModule;
+  /** The speech models to download; tests pass small ones. */
+  funasrModel?: ModelSpec;
+  whisperModel?: ModelSpec;
+  /** The bot's name for the menu header, the chat page and computer use's question; read at each use. */
+  botName?: () => string;
+  /** PNG shown as the avatar in the menu header, when it exists. */
+  avatarFile?: string;
+  controls?: PetBotControls;
+  /** Reads the talk key; tests pass a scripted one. */
+  watchHotkey?: typeof watchHotkey;
+  /** Starts the system recognizer's helper; tests pass a fake. */
+  spawnSystemRecognizer?: typeof spawn;
+  /** Directories whose subdirectories are installed figure packs (src/packs.ts). */
+  packRoots?: () => string[];
+  /** The one of them the dressing page installs packs into (src/pack-import.ts); without it the page offers no import. */
+  packDir?: () => string;
+  /** Called after the bot changed settings itself (`pet_set`), so an app watching the config knows it was not the person. */
+  onBotChange?: () => void;
+  /** What the status bubble shows for a tool call. */
+  describeTool?: DescribeTool;
+  /** The language of what the bot reads from this World (`model-text.ts`), read at each use; Chinese when absent. */
+  modelLanguage?: () => ModelLanguage;
+  /** The app language: what the person reads (see the module header). Read at each use; `zh` when absent. */
+  language?: () => Language;
+  /**
+   * The language the bot is to talk to the person in, named in the model-text language, when it is
+   * not that language itself; it becomes one line of the environment prompt (`{{pet.reply}}`). Null
+   * or absent: no such line.
+   */
+  replyLanguage?: () => string | null;
+  /** Called with each answer to computer use's question, asked in the pet's bubble. */
+  onCuaAnswer?: (answer: Answer) => void;
+  /** Core's fail-closed check for every input tool while no task-grant bridge is configured. */
+  allowCuaInput?: (tool: string) => boolean;
+  /** Identifies this Core run in native-window evidence. */
+  cuaInstanceId?: string;
+  /** Core confirms and issues a task-level or single-step grant for a supported native target. */
+  allowsOrdinaryCuaInput?: (request: Pick<CuaInputGrantRequest, 'tool' | 'target' | 'expectedChange'>) => boolean;
+  authorizeCuaInput?: (request: CuaInputGrantRequest) => Promise<CuaInputAuthorization | null>;
+  /** Explicitly cancels an active desktop CUA task grant and its continuation state. */
+  revokeCuaTask?: (taskId: string) => void;
+  /** Suspends ephemeral in-memory CUA grants on shutdown/window switch without cancelling persisted tasks. */
+  suspendCuaTask?: (taskId: string) => void;
+  /** Returns the persisted resumable CUA task ID on startup, if any. */
+  resumeCuaTaskId?: () => string | null;
+  /** Exact app-managed Cua Driver endpoint and session. */
+  cuaDriver?: CuaDriverOptions;
+  /** Optional natural-speech style guidance appended into `{{pet.reply}}` (Engine 1, 0 latency). */
+  stylePromptHint?: () => string | null;
+  getSkillPlaybooksHint?: () => string | null;
+  /** Optional Stage-2 local style rewriter and banned-phrase sanitizer (decoupled from voice state). */
+  styleRewriter?: {
+    isVoiceActive(): boolean;
+    rewriteText(draftText: string, ctx: { lastUserText?: string }): Promise<string | null>;
+    sanitizeBanned?(text: string): string;
+  };
+  /** Optional decoupled Vision/OCR fallback when the active primary model cannot read image blobs directly. */
+  describeImage?: (input: { bytes: Uint8Array; mime: string; name?: string }) => Promise<{ caption?: string; ocrText?: string } | null>;
+  /** Optional dormancy gate for desktop CUA (`features.desktopCua`); when false, 0 CUA tools & 0 CUA prompt. */
+  cuaEnabled?: () => boolean;
+  /** Optional dormancy gate for built-in syllable & snore sounds (`features.petSyllableSound`). */
+  syllableSoundEnabled?: () => boolean;
+  /** Optional dormancy gate for OpenCode guest avatar (`features.opencodeGuestAvatar`). */
+  guestAvatarEnabled?: () => boolean;
+  /** Real-time touch observer invoked immediately on touch flush before event delivery. */
+  onTouch?: (touch: DesktopPetTouchEvent, now: number) => DesktopPetTouchDecision | void;
+  /** Optional gate indicating whether real-time emotional touch voice is active. */
+  realtimeTouchVoice?: () => boolean;
+}
+
+type SherpaEngine = Exclude<AsrEngine, 'system'>;
+
+interface PendingWalk {
+  resolve: (text: string) => void;
+  timer: NodeJS.Timeout;
+  /** The figure's target it goes to, as the bot reads its name; absent for a default target. */
+  target?: string;
+  /** The call's interrupt asked the page to stop the walk. */
+  stopping?: boolean;
+}
+
+interface PendingAsk {
+  id: string;
+  question: string;
+  options: string[];
+  allowOwn: boolean;
+}
+
+type TouchSensitivityLevel = 'normal' | 'sensitive' | 'high';
+
+const SENSITIVITY_RANK: Record<TouchSensitivityLevel, number> = { normal: 0, sensitive: 1, high: 2 };
+function normalizeSensitivity(raw: unknown, sensitiveFlag: boolean): TouchSensitivityLevel {
+  if (raw === 'high' || raw === 'sensitive' || raw === 'normal') return raw;
+  return sensitiveFlag ? 'sensitive' : 'normal';
+}
+function maxSensitivity(a: TouchSensitivityLevel, b: TouchSensitivityLevel): TouchSensitivityLevel {
+  return SENSITIVITY_RANK[b] > SENSITIVITY_RANK[a] ? b : a;
+}
+
+interface TouchBatch {
+  kind: string;
+  zone: string | null;
+  sensitivity: TouchSensitivityLevel;
+  sensitive: boolean;
+  count: number;
+  durationMs: number;
+  woke: boolean;
+  asleep: boolean;
+  x: number | null;
+  crashed: boolean;
+  shaken: boolean;
+  perch: string | null;
+  localVoice: boolean;
+  timer: NodeJS.Timeout;
+}
+
+interface HeardLine { text: string; at: number; ms: number; dropped?: boolean }
+
+interface PendingConfirm {
+  resolve: (result: ConfirmResult) => void;
+  /** How many choices the bubble shows: the last one is no. */
+  choices: number;
+  timer: NodeJS.Timeout;
+}
+
+/** Characters a step's line is shown for per second (typing, then reading), for its time limit. */
+const DIALOG_CPS = 4;
+
+let seq = 0;
+const nextId = (p: string) => `${p}${Date.now().toString(36)}${(seq++).toString(36)}`;
+const pct = (fraction: number) => `${Math.round(fraction * 100)}%`;
+
+/** The first expression among a beat's words for the chat page's tag: its id, and its first name in each language of the body's vocabulary. */
+function moodOf(actions: readonly string[], vocab: readonly VocabWord[]): { mood?: Record<string, string> } {
+  const v = actions.map((a) => vocab.find((e) => e.id === a)).find((e) => e?.kind === 'expression' && e.id !== 'neutral');
+  if (!v) return {};
+  return { mood: { id: v.id, ...Object.fromEntries(Object.entries(v.names).flatMap(([lang, names]) => (names[0] ? [[lang, names[0]]] : []))) } };
+}
+
+/** Images of a chat page message: the whole batch is taken, or the reason it is not. */
+function parseChatImages(raw: unknown, user: string, s: PetText['chat'], m: ModelText): { ok: true; blobs: BlobInput[] } | { ok: false; reason: string } {
+  if (raw === undefined) return { ok: true, blobs: [] };
+  if (!Array.isArray(raw)) return { ok: false, reason: s.badImages };
+  if (raw.length > IMAGES_MAX) return { ok: false, reason: s.tooManyImages(IMAGES_MAX) };
+  const blobs: BlobInput[] = [];
+  for (const [i, item] of raw.entries()) {
+    const img = (item ?? {}) as { mime?: unknown; base64?: unknown; name?: unknown };
+    if (typeof img.mime !== 'string' || !IMAGE_MIMES.has(img.mime)) return { ok: false, reason: s.badMime(String(img.mime)) };
+    const bytes = typeof img.base64 === 'string' ? Buffer.from(img.base64, 'base64') : Buffer.alloc(0);
+    if (bytes.length === 0) return { ok: false, reason: s.emptyImage };
+    if (bytes.length > IMAGE_MAX_BYTES) return { ok: false, reason: s.bigImage(IMAGE_MAX_BYTES / 1048576) };
+    const name = typeof img.name === 'string' && img.name.trim() ? img.name.trim().slice(0, 120) : undefined;
+    blobs.push({ bytes, mime: img.mime, ...(name ? { name } : {}), fallbackText: m.image(user, i + 1, raw.length) });
+  }
+  return { ok: true, blobs };
+}
+
+export class DesktopPetWorld implements World {
+  readonly id = DESKTOP_PET_ID;
+  private host: WorldHost | null = null;
+  private log: Logger | null = null;
+  private readonly cfg: DesktopPetConfigSection;
+  private readonly server: PetServer;
+  /** The syllables of the pet page's speech; its dictionaries load the first time a text needs them. */
+  private readonly speechText = new SpeechText(SPEECH_DATA, join(WEB_DIR, 'speech', 'zh.json'));
+  private windowHost: WindowHost | null = null;
+  private readonly store: RuntimeStore;
+  private funasr: SherpaAsr | null = null;
+  private whisper: SherpaAsr | null = null;
+  private system: SystemRecognizer | null = null;
+  /** The engine the running backend belongs to; a config change starts the other one. */
+  private runningEngine: AsrEngine | null = null;
+  private voiceGeneration = 0;
+  private voiceStopping: Promise<void> | null = null;
+  private voiceEnabled = false;
+  /** `cua.enabled` as syncPrefs last saw it: switching it off ends the engine process. */
+  private cuaSeen = false;
+  /** The person asked to send what was heard now, without waiting for the pause that ends a sentence. */
+  private committing = false;
+  private readonly segmenter: Segmenter;
+  private readonly packer = new Packer({ minChars: 1 });
+  private readonly queue: Utterance[] = [];
+  private transcribing = false;
+  private packTimer: NodeJS.Timeout | null = null;
+  private wasSpeaking = false;
+  private screen: { w: number; h: number } | null = null;
+  /** The pet window said it is hidden (its menu's or the tray's 「隐藏」); reset when a page connects. */
+  private petHidden = false;
+  private busyUntil = 0;
+  private readonly walks = new Map<string, PendingWalk>();
+  private ask: PendingAsk | null = null;
+  private touch: TouchBatch | null = null;
+  /** A touch has woken the bot and no turn has ended since; touches until then wait for the next wake. */
+  private touchWoke = false;
+  /** The local date of the last event's time stamp; the next event on another date names its date again. */
+  private stampDay = '';
+  private prefsKey = '';
+  private prefsTimer: NodeJS.Timeout | null = null;
+  /** Where the pet window last said the pet stands, measured as `petX` is; written by `savePosition` on stop. */
+  private standX: number | null = null;
+  private readonly voiceSockets = new Set<WorldStreamSocket>();
+  private lastLevelAt = 0;
+  private readonly heard: HeardLine[] = [];
+  private readonly counts = { utterances: 0, delivered: 0, dropped: 0 };
+  private micState: { state: string; detail: string | null } = { state: 'off', detail: null };
+  private devices: Array<{ id: string; label: string }> = [];
+  private readonly confirms = new Map<string, PendingConfirm>();
+  private readonly dialogs = new Map<string, { settle: (a: PetDialogAnswer) => void; accept: (a: PetDialogAnswer) => boolean; remember: (a: PetDialogAnswer) => void }>();
+  private readonly admittedDialogAnswers = new WeakMap<object, { text: string; input?: GuideChoiceSnapshot }>();
+  private readonly admittedAnswers = new WeakMap<object, SourceMapSpan[]>();
+  private readonly admittedAskReceipts = new WeakSet<object>();
+  private readonly admittedSayReceipts = new WeakMap<object, string>();
+  private readonly admittedActReceipts = new WeakMap<object, string>();
+  /** The talk key is down (hold) or was switched on (toggle). */
+  private talking = false;
+  /** With `micOnPress`: the page keeps the microphone open from the talk key's press until MIC_RELEASE_MS after its release. */
+  private micHeld = false;
+  private micReleaseTimer: NodeJS.Timeout | null = null;
+  /** Counts cancelled captures; a transcription begun before a cancel is dropped when it lands. */
+  private cancels = 0;
+  private keyWatcher: KeyWatcher | null = null;
+  /** Why the talk key cannot be read; the gate then stays closed. */
+  private hotkeyProblem: string | null = null;
+  private hotkeyKey = '';
+  /** The typing key's watcher while `typeKey.enabled`, and why it cannot be read. */
+  private typeWatcher: KeyWatcher | null = null;
+  private typeKeyProblem: string | null = null;
+  private typeKeyKey = '';
+  private level = -100;
+  private readonly chat = new ChatSockets();
+  private readonly activity = new ActivityGroup();
+  /** What the status bubble shows. */
+  private readonly status: StatusTracker;
+  /** Computer use; its tools and its part of the environment prompt are there while `cua.enabled` is on. */
+  private readonly cua: Cua;
+  private phase: RunPhase | null = null;
+  /** The person's messages (typed, spoken) not yet delivered to the bot, by cursor. */
+  private readonly pendingChat = new Set<number>();
+  private readonly assistantResponseIds = new Set<string>();
+  private readonly pendingAssistantResponses: Array<{ responseId: string; text: string }> = [];
+  private readonly spokenThisTurn = new Set<string>();
+  private assistantFlush: Promise<void> = Promise.resolve();
+  /** Serializes assistant bubble sends so multiple replies in one turn never overtake each other. */
+  private assistantBubbleChain: Promise<void> = Promise.resolve();
+  /** Bumped whenever a new user turn starts or a round is preempted, cancelling stale say bubbles. */
+  private sayEpoch = 0;
+  /** Tracks whether we are already inside a `delivering` (round=undefined) notification to avoid duplicate clears. */
+  private inDeliveringBatch = false;
+  /** True when the active turn invoked an external messaging reply tool (e.g. `wechat_send`), suppressing plain-text desktop bubble bleed. */
+  private turnUsedExternalReplyTool = false;
+  /** Current OpenResponses generation id observed on the trusted outputTap stream. */
+  private activeResponseId: string | null = null;
+  /** Trusted FIFO queue of pet_say calls observed on outputTap in this response. */
+  private readonly pendingSayCalls: Array<{ generationId: string | null; outputIndex: number; callId?: string }> = [];
+  private readonly pendingAskCalls: Array<{ generationId: string | null; outputIndex: number; callId?: string }> = [];
+  /** Registered voiceSync.v1 early-speak chunk listener for same-source preview bubbles. */
+  private earlySpeakHandler: ((ev: { generationId: string; outputIndex: number; tool: string; segmentOrdinal: number; segmentId: string; text: string; mood?: string; textStart: number; textEnd: number }) => void) | null = null;
+  /** Bounded set of previewKeys already pushed to the pet page to avoid duplicate previews. */
+  private readonly emittedPreviews = new Set<string>();
+  /** Bounded desensitized voice-bubble sync trace reported by the pet page (no raw text). */
+  private readonly syncTrace: Array<Record<string, unknown>> = [];
+  /** The first cursor of this run: Core queues this World's undelivered events from before it again at start. */
+  private startCursor = 0;
+  /** Text the bubble's expand button carried, until a chat page takes it. */
+  private draft: string | null = null;
+  /** Latest typed/spoken user input text for optional muted-mode style-rewriter context. */
+  private lastUserInputText = '';
+  private pausedShown: boolean | null = null;
+  private botShown: string | null = null;
+
+  /** Installs packs the dressing page sends, when the app named a directory for them. */
+  private readonly importer: PackImporter | null;
+
+  constructor(private readonly opts: DesktopPetWorldOptions) {
+    this.cfg = opts.cfg;
+    this.cua = new Cua({
+      cfg: () => this.cfg.cua,
+      driver: () => new CuaDriver(opts.cuaDriver),
+      botName: opts.botName,
+      modelLanguage: () => this.language,
+      language: () => this.appLanguage,
+      allowInput: opts.allowCuaInput,
+      instanceId: opts.cuaInstanceId,
+      allowsOrdinaryInput: opts.allowsOrdinaryCuaInput,
+      authorizeInput: opts.authorizeCuaInput,
+      revokeInputTask: opts.revokeCuaTask,
+      suspendInputTask: opts.suspendCuaTask,
+      initialTaskId: opts.resumeCuaTaskId,
+      askPermission: async (question, choices) => {
+        const answer = await this.confirm(question, choices);
+        if (answer === 'unavailable') return null;
+        const said: Answer = answer === 'yes' || answer === 'timeout' ? answer : 'no';
+        opts.onCuaAnswer?.(said);
+        return said;
+      },
+    });
+    this.importer = opts.packDir ? new PackImporter({ packDir: opts.packDir, packs: () => this.packs(), text: () => this.ui }) : null;
+    this.status = new StatusTracker((status) => this.server.sendPet({ t: 'status', status }), opts.describeTool, () => this.ui.busy);
+    this.segmenter = new Segmenter(this.segmentConfig(), FRAME_MS);
+    this.segmenter.setSink(this.sink);
+    this.store = new RuntimeStore({ runtimesRoot: opts.runtimesRoot, modelsDir: opts.modelsDir, fetchImpl: opts.fetchImpl, funasrModel: opts.funasrModel, whisperModel: opts.whisperModel, text: () => this.ui });
+    this.server = new PetServer({
+      port: () => this.cfg.port,
+      webDir: WEB_DIR,
+      live2dCoreFile: join(opts.runtimesRoot(), 'live2d', 'live2dcubismcore.min.js'),
+      snapshot: () => this.snapshot(),
+      onPetMessage: (msg) => this.onPage(msg),
+      onAudio: (frame) => this.onAudio(frame),
+      onPetConnect: () => {
+        this.petHidden = false;
+        this.log?.info('桌宠页面已连接');
+        if (this.ambientMood) {
+          this.server.sendPet({
+            t: 'ambient',
+            expression: this.ambientMood.expression,
+            intensity: this.ambientMood.intensity ?? 0,
+            tag: this.ambientMood.tag ?? null,
+          });
+        }
+      },
+      onPetDisconnect: () => this.onPageGone(),
+      onSkin: (skin) => this.saveSkin(skin),
+      onPrefs: (prefs) => this.savePrefs(prefs),
+      avatarFile: opts.avatarFile,
+      packs: () => this.packs(),
+      packProblems: () => this.packScan().problems,
+      importer: this.importer ?? undefined,
+      language: () => this.appLanguage,
+      text: () => this.ui,
+      overlay: () => this.cfg.window.exportOverlay,
+      speech: (text) => this.speechText.units(text, this.appLanguage),
+    });
+  }
+
+  /* ---------- figures ---------- */
+
+  /** Pack problems already logged, so a broken pack is reported once, not on every scan. */
+  private readonly packProblems = new Set<string>();
+  /** The figure (and a pack's pick, `id:scheme`) the pet page last said it shows, null before it said. */
+  private figureShown: string | null = null;
+  /** The figure the page said would not run, while the skin still names it: the page shows Coo meanwhile. */
+  private figureFailed: string | null = null;
+  /** The words each pack's body said it knows when the page last loaded it; a body that did not say is taken at its manifest's word. */
+  private readonly bodyWords = new Map<string, ReadonlySet<string>>();
+  /** The words the bot was last told it may use: its prompt's at start, then a `[figure]` event's or a `pet_set` receipt's. */
+  private toldVocab: readonly VocabWord[] = [];
+  /** The figure's own `pet_move_to` targets the bot was last told of, as `toldVocab` the words. */
+  private toldMoves: readonly MoveTarget[] = [];
+  /** A look the bot put on itself: the pet page's report of it is not told back (the receipt said it). */
+  private botLook: string | null = null;
+  /** `pet_quiet` in force: what it overrides, until when, and the settings it found (a change to them ends it). */
+  private quiet: { sound: boolean; roam: RoamMode; until: number; base: { sound: boolean; roam: RoamMode }; timer: NodeJS.Timeout } | null = null;
+
+  /** The built-in packs, then the installed ones; scanned on each call (a few small files). */
+  packs(): FigurePack[] {
+    return this.packScan().packs;
+  }
+
+  /** Shows, updates or hides the summoned guest avatar; false when disabled or no pet page is connected. */
+  guest(order: GuestOrder): boolean {
+    if (this.opts.guestAvatarEnabled && !this.opts.guestAvatarEnabled()) return false;
+    return this.server.sendPet({ t: 'guest', ...order });
+  }
+
+  /** Pushes sanitized desktop/music/pressure context signals to the pet page's Activity Director. */
+  pushContextSignal(context: Record<string, unknown>): boolean {
+    return this.server.sendPet({ t: 'context', context });
+  }
+
+  private ambientMood: { expression: string; intensity?: number; tag?: string } | null = null;
+
+  /** Sets or clears the P3 ambient baseline expression on the pet avatar without overriding P0/P1/P2 expressions. */
+  setAmbientMood(mood: { expression: string; intensity?: number; tag?: string } | null): boolean {
+    const next = mood && typeof mood.expression === 'string' && mood.expression.trim()
+      ? { expression: mood.expression.trim().toLowerCase(), intensity: mood.intensity ?? 0, tag: mood.tag }
+      : null;
+    this.ambientMood = next;
+    return this.server.sendPet({
+      t: 'ambient',
+      expression: next?.expression ?? 'neutral',
+      intensity: next?.intensity ?? 0,
+      tag: next?.tag ?? null,
+    });
+  }
+
+  /** `packs()` with what was wrong in the pack directories, each problem logged once. */
+  private packScan(): PackScan {
+    const scan = figurePacks(this.opts.packRoots?.() ?? [], this.appLanguage);
+    for (const { dir, reason, loaded } of scan.problems) {
+      const line = `${loaded ? '形象包有一部分没用上' : '形象包没加载'}:${dir}:${reason}`;
+      if (!this.packProblems.has(line)) { this.packProblems.add(line); this.log?.warn(line); }
+    }
+    return scan;
+  }
+
+  /** The pack of the figure the skin asks for (Coo for one that is not installed); null only when even Coo's would not load. */
+  private currentPack(packs = this.packs()): FigurePack | null {
+    const figure = this.cfg.skin.figure ?? COO;
+    return packFor(packs, figure === this.figureFailed ? COO : figure);
+  }
+  /** The words the body on screen does: its pack's vocabulary, less the words its body said it does not know. */
+  private vocab(pack = this.currentPack()): VocabWord[] {
+    if (!pack) return [];
+    const known = this.bodyWords.get(pack.id);
+    return known ? pack.manifest.vocab.filter((w) => known.has(w.id)) : pack.manifest.vocab;
+  }
+  /** The `pet_move_to` targets of the body on screen's pack, beyond the default ones. */
+  private moves(): MoveTarget[] {
+    return this.currentPack()?.manifest.moves ?? [];
+  }
+
+  /** The language of what the bot reads from this World. */
+  private get language(): ModelLanguage {
+    return this.opts.modelLanguage?.() ?? 'zh';
+  }
+
+  /** The text table of that language. */
+  private get t(): ModelText {
+    return MODEL_TEXT[this.language];
+  }
+
+  /** The app language: what the person reads. */
+  private get appLanguage(): Language {
+    return this.opts.language?.() ?? 'zh';
+  }
+
+  /** The text table of the app language. */
+  private get ui(): PetText {
+    return petText(this.appLanguage);
+  }
+
+  /** What events and bubbles call the person: the set name, else the app language's default. */
+  get userName(): string {
+    return this.cfg.user || this.ui.defaultUser;
+  }
+
+  /** Traditional characters heard become Simplified: the setting is on and the app language is Simplified Chinese. */
+  private get simplifies(): boolean {
+    return this.cfg.asr.simplified && this.appLanguage === 'zh';
+  }
+
+  /** Sends the pages what changed in the config now, without waiting for the next look; an app calls it after it changes the app language. */
+  refresh(): void {
+    this.syncPrefs();
+  }
+
+  /**
+   * How the words the bot may use and the places it may go changed since it was last told, or ''. From here the
+   * bot counts as told those of now.
+   */
+  private vocabNote(): string {
+    const now = this.vocab(), moves = this.moves();
+    const notes = [vocabChange(this.toldVocab, now, this.language), moveChange(this.toldMoves, moves, this.language)];
+    this.toldVocab = now;
+    this.toldMoves = moves;
+    return notes.filter(Boolean).join('\n\n');
+  }
+
+  /** What the body looks like now, with its picked options. */
+  private bodyText(pack: FigurePack | null): string {
+    if (!pack) return '';
+    const { language, t } = this;
+    const m = pack.manifest;
+    const scheme = lookOf(pack, this.cfg.skin);
+    const picks = scheme.split('-');
+    const preset = m.presets.find((p) => p.id === scheme);
+    const chosen = m.axes.map((a, i) => {
+      const o = a.options.find((x) => x.id === (preset?.pick[a.id] ?? picks[i])) ?? a.options[0]!;
+      return t.pick(modelName(a.name, a.id, language), modelName(o.name, o.id, language));
+    });
+    return t.body(modelName(m.name, pack.id, language), nameIn(m.about, language), chosen);
+  }
+
+  /**
+   * The pet page's report of the figure it shows: a switch the bot did not see in its prompt is told
+   * after the debounce (changes in a row come as one batch); a pack that would not load (the page then
+   * shows Coo) is told at once. Either way the bot hears how the words it may use changed, the words
+   * a newly loaded body says it does not know among them (`words`, the kit's bodies send it).
+   */
+  private onFigure(msg: PageMessage): void {
+    const id = typeof msg.id === 'string' ? msg.id : COO;
+    const before = this.figureShown;
+    const packs = this.packs();
+    const pack = packs.find((p) => p.id === id) ?? null;
+    if (msg.ok !== true) {
+      this.figureShown = COO;
+      this.figureFailed = id;
+      const reason = typeof msg.reason === 'string' ? msg.reason.slice(0, 200) : this.t.reasonUnknown;
+      // the page shows Coo instead, whose words then hold too
+      const coo = packs.find((p) => p.id === COO) ?? null;
+      const note = this.vocabNote();
+      const name = modelName(pack?.manifest.name, id, this.language);
+      void this.push('desktop-pet.figure', 'desktop-pet.figure', this.t.figureFailed(name, reason, this.bodyText(coo), note), 'flush',
+        { meta: { figure: { kind: 'failed', name: { ...pack?.manifest.name, id } } } });
+      return;
+    }
+    if ('words' in msg) {
+      if (Array.isArray(msg.words)) this.bodyWords.set(id, new Set(msg.words.filter((w): w is string => typeof w === 'string')));
+      else this.bodyWords.delete(id);
+    }
+    const known = this.bodyWords.get(id);
+    const unknown = pack && known ? pack.manifest.vocab.filter((w) => !known.has(w.id)).map((w) => w.id) : [];
+    const problem = `形象包 ${id} 的词表里有身体不认得的词,没给 bot 用:${unknown.join('、')}`;
+    if (unknown.length && !this.packProblems.has(problem)) { this.packProblems.add(problem); this.log?.warn(problem); }
+    if (id === this.cfg.skin.figure) this.figureFailed = null;
+    const shown = id === COO ? COO : `${id}:${typeof msg.scheme === 'string' ? msg.scheme : ''}`;
+    this.figureShown = shown;
+    let look: string | null = null;
+    // what the chat page says of a switch the person made: another figure, or another dress of the same one
+    let change: ChatFigure | null = null;
+    if (before !== null && before !== shown) {
+      if (shown === this.botLook) this.botLook = null;
+      else {
+        look = this.t.figureNow(this.bodyText(pack));
+        change = { kind: before.split(':')[0] === id ? 'dress' : 'figure', name: { ...pack?.manifest.name, id } };
+      }
+    }
+    const note = this.vocabNote();
+    const text = look && note ? `${look}\n${note}` : look ?? (note ? this.t.figureNote(note) : null);
+    if (text) void this.push('desktop-pet.figure', 'desktop-pet.figure', text, 'debounce', change ? { meta: { figure: change } } : {});
+  }
+
+  /* ---------- lifecycle ---------- */
+
+  async start(host: WorldHost): Promise<void> {
+    this.host = host;
+    this.startCursor = host.store.latestCursor() + 1;
+    this.log = host.log;
+    this.cua.start(host);
+    // the words and targets the prompt is rendered with, until the bot is told otherwise
+    this.toldVocab = this.vocab();
+    this.toldMoves = this.moves();
+    await this.server.start();
+    this.windowHost = new WindowHost(host.log, () => this.t.window);
+    if (this.cfg.window.enabled) this.openWindow();
+    const sherpa = (engine: SherpaEngine, kind: SherpaModelKind) => new SherpaAsr({
+      kind,
+      model: () => this.sherpaModel(engine),
+      language: () => this.asrLanguage(),
+      text: () => this.ui,
+      threads: () => this.cfg.asr.threads,
+      log: host.log,
+      load: this.opts.loadSherpa,
+    });
+    this.funasr = sherpa('funasr', SENSEVOICE);
+    this.whisper = sherpa('whisper', WHISPER);
+    this.system = new SystemRecognizer({
+      language: () => this.asrLanguage(),
+      culture: () => SYSTEM_CULTURES[this.appLanguage] ?? '',
+      text: () => this.ui,
+      timeoutMs: () => this.cfg.asr.timeoutMs,
+      log: host.log,
+      spawnImpl: this.opts.spawnSystemRecognizer,
+    });
+    this.cuaSeen = this.cfg.cua.enabled;
+    if (this.cfg.asr.enabled) void this.startVoiceBackend();
+    await this.syncHotkey();
+    await this.syncTypeKey();
+    this.earlySpeakHandler = (ev) => this.onEarlySpeakChunk(ev);
+    this.ensureVoiceSyncBridge().onEarlySpeakChunk = this.earlySpeakHandler;
+    this.prefsKey = this.prefsSignature();
+    this.prefsTimer = setInterval(() => this.syncPrefs(), PREFS_SYNC_MS);
+  }
+
+  async stop(): Promise<void> {
+    const bridge = this.voiceSyncBridge();
+    if (bridge && this.earlySpeakHandler && bridge.onEarlySpeakChunk === this.earlySpeakHandler) {
+      delete bridge.onEarlySpeakChunk;
+    }
+    this.earlySpeakHandler = null;
+    this.emittedPreviews.clear();
+    this.voiceGeneration++;
+    this.runningEngine = null;
+    this.status.clear();
+    if (this.quiet) clearTimeout(this.quiet.timer);
+    this.quiet = null;
+    if (this.prefsTimer) clearInterval(this.prefsTimer);
+    this.prefsTimer = null;
+    this.savePosition();
+    await this.importer?.cancel();
+    if (this.packTimer) clearTimeout(this.packTimer);
+    this.packTimer = null;
+    if (this.touch) clearTimeout(this.touch.timer);
+    this.touch = null;
+    this.touchWoke = false;
+    this.keyWatcher?.stop();
+    this.keyWatcher = null;
+    this.typeWatcher?.stop();
+    this.typeWatcher = null;
+    this.typeKeyKey = '';
+    if (this.micReleaseTimer) clearTimeout(this.micReleaseTimer);
+    this.micReleaseTimer = null;
+    for (const c of this.confirms.values()) { clearTimeout(c.timer); c.resolve('unavailable'); }
+    this.confirms.clear();
+    for (const d of this.dialogs.values()) d.settle({ unavailable: true });
+    this.dialogs.clear();
+    for (const w of this.walks.values()) { clearTimeout(w.timer); w.resolve(this.t.walkWorldStopped); }
+    this.walks.clear();
+    for (const s of this.voiceSockets) s.close('stopped');
+    this.voiceSockets.clear();
+    this.chat.closeAll('stopped');
+    await this.windowHost?.stop();
+    await this.funasr?.stop();
+    await this.whisper?.stop();
+    await this.system?.stop();
+    await this.server.stop();
+    await this.cua.stop();
+    this.host = null;
+  }
+
+  onTurnEnded(): void {
+    this.touchWoke = false;
+    this.cua.onTurnEnded();
+    this.voiceSyncBridge()?.pruneRewrittenStreams?.();
+  }
+
+  /** Computer use is on and this system runs it. */
+  private get cuaOn(): boolean {
+    const flag = this.opts.cuaEnabled ? this.opts.cuaEnabled() : this.cfg.cua.enabled;
+    return flag && this.cua.unsupported() === null;
+  }
+
+  /** Computer use is off on a system that runs it, and the app can show its switch (suppressed under true dormancy). */
+  private get cuaCanOpen(): boolean {
+    if (this.opts.cuaEnabled && !this.opts.cuaEnabled()) return false;
+    return !this.cfg.cua.enabled && this.cua.unsupported() === null && !!this.opts.controls?.openCuaSettings;
+  }
+
+  private openCuaSettings(): ToolOutcome {
+    this.opts.controls?.openCuaSettings?.();
+    return { text: this.t.cuaSettingsOpened(this.userName) };
+  }
+
+  private voiceSyncBridge(): {
+    activeGenerationId?: string | null;
+    recentJobs?: Array<Record<string, unknown>>;
+    skippedSegments?: Array<{ key?: string; generationId?: string; contentOrdinal?: number; reason?: string; textStart?: number; wholeCallSilent?: boolean; ts?: number }>;
+    rewrittenStreams?: Map<string, {
+      generationId: string;
+      outputIndex: number;
+      createdAt: number;
+      finished: boolean;
+      chunks: Array<{ chunkIndex: number; rawChunk: string; promise: Promise<string>; resolvedText?: string }>;
+      waitAll: () => Promise<string[]>;
+      freezePending?: (reason: string) => string[];
+    }>;
+    pruneRewrittenStreams?: (now?: number) => void;
+    onEarlySpeakChunk?: (ev: { generationId: string; outputIndex: number; tool: string; segmentOrdinal: number; segmentId: string; text: string; mood?: string; textStart: number; textEnd: number }) => void;
+    hush?: (reason?: string) => void;
+  } | null {
+    const bridge = (globalThis as Record<symbol, unknown>)[Symbol.for('coopanion.voiceSync.v1')];
+    return bridge && typeof bridge === 'object'
+      ? (bridge as {
+          activeGenerationId?: string | null;
+          recentJobs?: Array<Record<string, unknown>>;
+          skippedSegments?: Array<{ key?: string; generationId?: string; contentOrdinal?: number; reason?: string; textStart?: number; wholeCallSilent?: boolean; ts?: number }>;
+          rewrittenStreams?: Map<string, {
+            generationId: string;
+            outputIndex: number;
+            createdAt: number;
+            finished: boolean;
+            chunks: Array<{ chunkIndex: number; rawChunk: string; promise: Promise<string>; resolvedText?: string }>;
+            waitAll: () => Promise<string[]>;
+            freezePending?: (reason: string) => string[];
+          }>;
+          pruneRewrittenStreams?: (now?: number) => void;
+          onEarlySpeakChunk?: (ev: { generationId: string; outputIndex: number; tool: string; segmentOrdinal: number; segmentId: string; text: string; mood?: string; textStart: number; textEnd: number }) => void;
+          hush?: (reason?: string) => void;
+        })
+      : null;
+  }
+
+  private ensureVoiceSyncBridge(): NonNullable<ReturnType<DesktopPetWorld['voiceSyncBridge']>> {
+    const existing = this.voiceSyncBridge();
+    if (existing) return existing;
+    const key = Symbol.for('coopanion.voiceSync.v1');
+    const created = { activeGenerationId: null, recentJobs: [] };
+    (globalThis as Record<symbol, unknown>)[key] = created;
+    return created;
+  }
+
+  private onEarlySpeakChunk(ev: { generationId: string; outputIndex: number; tool: string; segmentOrdinal: number; segmentId: string; text: string; mood?: string; textStart: number; textEnd: number }): void {
+    if (ev.tool !== 'pet_say' || ev.segmentOrdinal !== 1) return;
+    if (!ev.generationId || typeof ev.outputIndex !== 'number') return;
+    const text = typeof ev.text === 'string' ? ev.text.trim() : '';
+    if (!text) return;
+    const previewKey = `${ev.generationId}:${ev.outputIndex}`;
+    if (this.emittedPreviews.has(previewKey)) return;
+    this.emittedPreviews.add(previewKey);
+    if (this.emittedPreviews.size > 64) {
+      const oldest = this.emittedPreviews.values().next().value;
+      if (oldest !== undefined) this.emittedPreviews.delete(oldest);
+    }
+    const vocab = this.vocab();
+    const actions = ev.mood ? parseActions([ev.mood], vocab).actions : [];
+    if (!actions.some((a) => vocab.find((v) => v.id === a)?.kind === 'expression')) {
+      const inferred = inferFallbackExpression(text, vocab);
+      if (inferred) actions.unshift(inferred);
+    }
+    const utteranceId = nextId('p');
+    const scriptStart = typeof ev.textStart === 'number' && Number.isFinite(ev.textStart) && ev.textStart >= 0 ? ev.textStart : 0;
+    const scriptEnd = typeof ev.textEnd === 'number' && Number.isFinite(ev.textEnd) && ev.textEnd > scriptStart ? ev.textEnd : scriptStart + text.length;
+    const binding = {
+      bubbleId: `${utteranceId}:preview`,
+      sayEpoch: this.sayEpoch,
+      scriptStart,
+      scriptEnd,
+      generationId: ev.generationId,
+      outputIndex: ev.outputIndex,
+      contentOrdinal: ev.outputIndex,
+      segmentPrefix: `${ev.generationId}#${ev.outputIndex}:`,
+    };
+    this.server.sendPet({
+      t: 'say-preview',
+      id: utteranceId,
+      previewKey,
+      epoch: this.sayEpoch,
+      generationId: ev.generationId,
+      outputIndex: ev.outputIndex,
+      beat: { text, actions, anchors: [] },
+      binding,
+    });
+  }
+
+  private isSegmentSkipped(generationId: string | null, outputIndex: number | null): boolean {
+    if (!generationId || outputIndex === null) return false;
+    const list = this.voiceSyncBridge()?.skippedSegments;
+    if (!Array.isArray(list) || list.length === 0) return false;
+    const key = `${generationId}:${outputIndex}`;
+    const cutoff = Date.now() - 120_000;
+    return list.some((entry) => entry && entry.key === key && entry.wholeCallSilent !== false && (typeof entry.ts !== 'number' || entry.ts >= cutoff));
+  }
+
+  private truncatedOffsetFor(generationId: string | null, outputIndex: number | null): number | null {
+    if (!generationId || outputIndex === null) return null;
+    const list = this.voiceSyncBridge()?.skippedSegments;
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const key = `${generationId}:${outputIndex}`;
+    const cutoff = Date.now() - 120_000;
+    let minStart: number | null = null;
+    for (const entry of list) {
+      if (!entry || entry.key !== key || entry.wholeCallSilent !== false) continue;
+      if (typeof entry.ts === 'number' && entry.ts < cutoff) continue;
+      if (typeof entry.textStart !== 'number' || !Number.isFinite(entry.textStart)) continue;
+      if (minStart === null || entry.textStart < minStart) minStart = entry.textStart;
+    }
+    return minStart;
+  }
+
+  private buildBindings(
+    utteranceId: string,
+    spans: readonly BeatSpan[],
+    generationId: string | null,
+    outputIndex: number | null,
+    sayEpoch: number,
+  ): Array<Record<string, unknown>> {
+    const segmentPrefix = generationId && outputIndex !== null ? `${generationId}#${outputIndex}:` : undefined;
+    const wholeSilent = this.isSegmentSkipped(generationId, outputIndex);
+    const truncAt = wholeSilent ? null : this.truncatedOffsetFor(generationId, outputIndex);
+    return spans.map((span, i) => {
+      const beatSilent = wholeSilent || (truncAt !== null && span.scriptStart >= truncAt);
+      const hasPartialTrunc = truncAt !== null && !beatSilent && span.scriptEnd > truncAt;
+      return {
+        bubbleId: `${utteranceId}:b${i}`,
+        sayEpoch,
+        scriptStart: span.scriptStart,
+        scriptEnd: span.scriptEnd,
+        ...(generationId ? { generationId } : {}),
+        ...(outputIndex !== null ? { outputIndex, contentOrdinal: outputIndex } : {}),
+        ...(segmentPrefix ? { segmentPrefix } : {}),
+        ...(beatSilent ? { silent: true } : {}),
+        ...(hasPartialTrunc ? { truncatedAt: truncAt } : {}),
+      };
+    });
+  }
+
+  outputTap(): OutputTap | undefined {
+    if (!this.server.petConnected && this.chat.size === 0) return undefined;
+    return {
+      externalizes: () => false,
+      onEvent: (event) => {
+        this.status.onEvent(event);
+        const ev = event as unknown as {
+          type?: string;
+          output_index?: number;
+          response?: { id?: string };
+          item?: { type?: string; name?: string; call_id?: string };
+        };
+        if (ev.type === 'response.created') {
+          this.activeResponseId = ev.response?.id || this.voiceSyncBridge()?.activeGenerationId || null;
+          this.pendingSayCalls.length = 0;
+          this.pendingAskCalls.length = 0;
+        } else if (ev.type === 'response.output_item.added' && ev.item?.type === 'function_call' && ev.item.name === 'pet_say') {
+          const genId = this.activeResponseId || this.voiceSyncBridge()?.activeGenerationId || null;
+          this.pendingSayCalls.push({
+            generationId: genId,
+            outputIndex: typeof ev.output_index === 'number' ? ev.output_index : 0,
+            ...(ev.item.call_id ? { callId: ev.item.call_id } : {}),
+          });
+          this.pendingSayCalls.sort((a, b) => a.outputIndex - b.outputIndex);
+        } else if (ev.type === 'response.output_item.added' && ev.item?.type === 'function_call' && ev.item.name === 'pet_ask') {
+          const genId = this.activeResponseId || this.voiceSyncBridge()?.activeGenerationId || null;
+          this.pendingAskCalls.push({
+            generationId: genId,
+            outputIndex: typeof ev.output_index === 'number' ? ev.output_index : 0,
+            ...(ev.item.call_id ? { callId: ev.item.call_id } : {}),
+          });
+          this.pendingAskCalls.sort((a, b) => a.outputIndex - b.outputIndex);
+        } else if (
+          ev.type === 'response.output_item.added'
+          && ev.item?.type === 'function_call'
+          && (ev.item.name === 'wechat_send' || ev.item.name === 'wechat_send_voice')
+        ) {
+          this.turnUsedExternalReplyTool = true;
+        } else if (ev.type === 'response.failed' || ev.type === 'error') {
+          this.activeResponseId = null;
+          this.pendingSayCalls.length = 0;
+          this.pendingAskCalls.length = 0;
+        }
+        const reply = assistantReplyFromEvent(event);
+        if (!reply || this.assistantResponseIds.has(reply.responseId)) return;
+        this.assistantResponseIds.add(reply.responseId);
+        if (this.assistantResponseIds.size > 1024) this.assistantResponseIds.delete(this.assistantResponseIds.values().next().value!);
+        this.pendingAssistantResponses.push(reply);
+      },
+      onAbort: () => {
+        for (const reply of this.pendingAssistantResponses) this.assistantResponseIds.delete(reply.responseId);
+        this.pendingAssistantResponses.length = 0;
+        this.pendingSayCalls.length = 0;
+        this.pendingAskCalls.length = 0;
+        this.activeResponseId = null;
+        this.inDeliveringBatch = false;
+        this.turnUsedExternalReplyTool = false;
+        this.voiceSyncBridge()?.pruneRewrittenStreams?.();
+        this.clearQueuedSayBubbles();
+      },
+    };
+  }
+
+  private clearQueuedSayBubbles(): void {
+    this.sayEpoch++;
+    this.busyUntil = 0;
+    this.server.sendPet({ t: 'say-clear', epoch: this.sayEpoch });
+  }
+
+  /** Displays a real-time emotional touch voice bubble without recording it into chat history. */
+  emitTouchVoicePreview(opts: { generationId: string; text: string; expression?: string }): void {
+    const text = opts.text.trim();
+    if (!text) return;
+    const vocab = this.vocab();
+    const actions = opts.expression ? parseActions([opts.expression], vocab).actions : [];
+    const utteranceId = nextId('t');
+    const previewKey = `touch:${opts.generationId}`;
+    const binding = {
+      bubbleId: `${utteranceId}:touch`,
+      sayEpoch: this.sayEpoch,
+      scriptStart: 0,
+      scriptEnd: text.length,
+      generationId: opts.generationId,
+      outputIndex: 0,
+      contentOrdinal: 0,
+      segmentPrefix: `${opts.generationId}#0:`,
+    };
+    this.server.sendPet({
+      t: 'say-preview',
+      id: utteranceId,
+      previewKey,
+      epoch: this.sayEpoch,
+      generationId: opts.generationId,
+      outputIndex: 0,
+      beat: { text, actions, anchors: [] },
+      binding,
+    });
+  }
+
+  onSessionArchived(): void {
+    const text = this.ui.sessionArchived;
+    this.server.sendPet({ t: 'notice', text });
+    void this.record({ kind: 'notice', text }, text);
+  }
+
+  onRunPhase(phase: RunPhase): void {
+    this.phase = phase;
+    this.status.onPhase(phase);
+    if (phase.state === 'delivering' && phase.round === undefined) {
+      // Do not wipe active bubbles on internal/background batches; explicit preemption clears via onAbort.
+      if (!this.inDeliveringBatch) {
+        this.inDeliveringBatch = true;
+      }
+    } else if (phase.state !== 'delivering') {
+      this.inDeliveringBatch = false;
+    }
+    if (this.activity.observe(phase, Date.now())) this.chat.broadcast({ t: 'activity', steps: this.activity.steps, startedAt: this.activity.startedAt });
+    if (phase.state === 'idle') {
+      const replies = this.pendingAssistantResponses.splice(0);
+      const spoken = new Set(this.spokenThisTurn);
+      this.spokenThisTurn.clear();
+      const usedExternalReply = this.turnUsedExternalReplyTool;
+      this.turnUsedExternalReplyTool = false;
+      void this.closeActivity();
+      // Plain-text assistant output is a fallback only when the turn emitted neither pet_say/pet_ask
+      // nor an external reply (aligned with streamvoice and the Chat page).
+      const visible = (spoken.size > 0 || usedExternalReply)
+        ? []
+        : replies.filter((reply) => {
+            const beats = parseScript(reply.text, this.vocab()).beats.map((b) => b.text.trim()).filter(Boolean);
+            return beats.length > 0;
+          });
+      const epoch = this.sayEpoch;
+      for (const reply of visible) {
+        this.assistantBubbleChain = this.assistantBubbleChain
+          .then(() => this.sendAssistantBubble(reply.text, epoch, reply.responseId))
+          .catch((err: unknown) => this.log?.warn(`气泡发送失败:${(err as Error).message}`));
+      }
+      if (visible.length > 0) this.assistantFlush = this.assistantFlush.then(async () => {
+        for (const reply of visible) await this.record({ kind: 'assistant', responseId: reply.responseId }, reply.text);
+      }).catch((err: unknown) => this.log?.warn(`回复没能保存:${(err as Error).message}`));
+    }
+    this.chat.broadcast({ t: 'phase', phase });
+  }
+
+  /**
+   * The assistant's plain reply is a bubble too. Wait until its own E12 audio starts (preferring
+   * trusted `generationId` match) before showing it, so a long pet_say bubble is not replaced while
+   * its voice is still speaking. Transient clock errors do not fake idle.
+   */
+  private async sendAssistantBubble(text: string, epoch = this.sayEpoch, responseId: string | null = null): Promise<void> {
+    const target = (process.env.SOLIS_MLX_TTS_URL || process.env.COOPANION_MLX_TTS_URL || process.env.COOPANION_MLX_URL || 'http://127.0.0.1:9882').trim().replace(/\/+$/, '');
+    const started = Date.now();
+    let consecutiveErrors = 0;
+    while (Date.now() - started < 8_000) {
+      if (epoch !== this.sayEpoch) return;
+      if (responseId && this.isSegmentSkipped(responseId, -1)) break;
+      try {
+        const res = await fetch(`${target}/clock`, { signal: AbortSignal.timeout(600) });
+        if (!res.ok) {
+          if (++consecutiveErrors >= 3) break;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          continue;
+        }
+        consecutiveErrors = 0;
+        const clock = await res.json() as { playing?: boolean; current?: { text?: string; generationId?: string } | null; queue?: Array<{ generationId?: string }> };
+        const current = clock.current;
+        if (!clock.playing || !current) break;
+        if (responseId && current.generationId) {
+          if (current.generationId === responseId) break;
+        } else {
+          const currentText = current.text ?? '';
+          const clean = (value: string): string => value
+            .replace(/【[^】]*】/g, ' ')
+            .replace(/[<＜]\s*(?:tone|语气)\s*[:：][^<>＜＞\n]{1,64}[>＞]/gi, ' ')
+            .replace(/[<＜][^<>＜＞\n]{1,32}[>＞]/g, ' ')
+            .replace(/https?:\/\/\S+/g, ' ')
+            .replace(/[\p{Extended_Pictographic}\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ')
+            .replace(/[*_`~#>|]+/g, ' ')
+            .replace(/\s+/g, '');
+          const want = clean(text), got = clean(currentText);
+          const enough = want.length >= 8;
+          if (enough && got && (got === want
+            || (want.startsWith(got) && got.length >= 12)
+            || (got.startsWith(want) && want.length >= 12))) break;
+        }
+      } catch {
+        if (++consecutiveErrors >= 3) break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    if (epoch !== this.sayEpoch) return;
+    const parsed = parseScriptWithSpans(text, this.vocab());
+    const genId = responseId || this.voiceSyncBridge()?.activeGenerationId || null;
+    const fromVoiceSync = await this.consumeVoiceSyncRewrite(parsed.beats, genId, -1);
+    const { beats, spans } = fromVoiceSync ?? await this.maybeRewriteBeats(parsed.beats, parsed.spans);
+    if (epoch !== this.sayEpoch) return;
+    if (!beats.length) return;
+    const id = nextId('s');
+    this.server.sendPet({
+      t: 'say',
+      id,
+      epoch,
+      ...(genId ? { generationId: genId, outputIndex: -1 } : {}),
+      beats,
+      bindings: this.buildBindings(id, spans, genId, genId ? -1 : null, epoch),
+    });
+  }
+
+  /**
+   * A message that waited shows where the bot took it in: the steps done before that are recorded
+   * first, then a `delivered` record the history places the message at.
+   */
+  onEventsSettled(events: readonly EventEnvelope[], outcome: 'delivered' | 'discarded'): void {
+    const cursors = events
+      .filter((e) => this.pendingChat.delete(e.cursor) || (e.cursor < this.startCursor && chatItem(e)?.kind === 'user'))
+      .map((e) => e.cursor);
+    if (!cursors.length) return;
+    void (async () => {
+      await this.closeActivity();
+      const later = (this.host?.store.latestCursor() ?? 0) > Math.max(...cursors);
+      const at = outcome === 'delivered' && later
+        ? await this.record({ kind: 'delivered', cursors }, `送达了 ${cursors.map((c) => `#${c}`).join('、')}`)
+        : null;
+      this.chat.broadcast({ t: 'settled', cursors, outcome, ...(at !== null ? { at } : {}) });
+    })();
+  }
+
+  /** The steps since the pet's last line become one record: before each line, when the loop goes idle, before a waiting message is placed. */
+  private async closeActivity(): Promise<void> {
+    const group = this.activity.take(Date.now());
+    if (!group) return;
+    this.chat.broadcast({ t: 'activity', steps: null });
+    await this.record({ kind: 'activity', ...group }, `做了:${group.steps.join('、')}`);
+  }
+
+  /**
+   * One frame from a chat page:
+   * - `hello`: the history, the messages still pending, the loop's phase and the pause, and a draft the bubble carried
+   * - `more { before }`: the history before that cursor
+   * - `send { id, text, images }`: a message typed on the page, delivered with `preempt`; answered with `sent { id, cursor }` or `rejected { id, reason }`
+   * - `now { cursor }`: a pending message delivered at once, stopping what the bot is doing (`interrupt`)
+   * - `withdraw { cursor }`: a pending message taken back; answered with `withdrawn { cursor }` to every page, or `notice` when it was already delivered
+   * - `answer { askId, index | text }`: the open `pet_ask` answered on the page
+   *
+   * `init` and `ask` frames carry the id of the question that can still be answered (`askId`, null
+   * when none). `init` and `older` carry `refs`: the `withdrawn` and `delivered` records in that
+   * stretch of history about messages before it, which the page applies to the pages it loads later.
+   */
+  private async onChat(msg: Record<string, unknown>, socket: WorldStreamSocket, language: Language): Promise<void> {
+    const host = this.host;
+    const s = petText(language).chat;
+    switch (msg.t) {
+      case 'hello': {
+        const page = host ? this.chatPage() : { items: [], more: false };
+        this.chat.send(socket, {
+          t: 'init', ...page, pending: [...this.pendingChat], askId: this.ask?.id ?? null, phase: this.phase,
+          activity: this.activity.steps.length ? { steps: this.activity.steps, startedAt: this.activity.startedAt } : null,
+          paused: this.opts.controls?.isPaused?.() ?? false, user: this.userName, bot: this.botName(),
+          imagesSeen: (host?.modelFacts.accepts('image/jpeg') ?? false) || Boolean(this.opts.describeImage),
+        });
+        if (this.draft !== null) { this.chat.send(socket, { t: 'draft', text: this.draft }); this.draft = null; }
+        return;
+      }
+      case 'more': {
+        if (!host || typeof msg.before !== 'number') return;
+        this.chat.send(socket, { t: 'older', ...this.chatPage(msg.before) });
+        return;
+      }
+      case 'send': {
+        const id = msg.id;
+        const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, CHAT_TEXT_MAX) : '';
+        const images = parseChatImages(msg.images, this.userName, s, this.t);
+        if (!images.ok) { this.chat.send(socket, { t: 'rejected', id, reason: images.reason }); return; }
+        if (!text && images.blobs.length === 0) return;
+        if (!host) { this.chat.send(socket, { t: 'rejected', id, reason: s.offline }); return; }
+        this.voiceSyncBridge()?.hush?.('user-barge-in');
+        let modelText = text;
+        if (images.blobs.length > 0 && !host.modelFacts.accepts('image/jpeg') && this.opts.describeImage) {
+          const descriptions = await Promise.all(images.blobs.slice(0, 3).map((blob) =>
+            ('bytes' in blob
+              ? this.opts.describeImage!({ bytes: blob.bytes, mime: blob.mime, name: blob.name }).catch(() => null)
+              : Promise.resolve(null))));
+          const visLines: string[] = [];
+          descriptions.forEach((desc, idx) => {
+            if (!desc) return;
+            const prefix = images.blobs.length > 1 ? `图片 ${idx + 1}` : '图片';
+            if (desc.caption?.trim()) visLines.push(`[${prefix}画面]: ${desc.caption.trim().slice(0, 400)}`);
+            if (desc.ocrText?.trim()) visLines.push(`[${prefix}文字]: ${desc.ocrText.trim().slice(0, 1400)}`);
+          });
+          if (visLines.length > 0) {
+            modelText = [text, ...visLines].filter(Boolean).join('\n');
+          }
+        }
+        const e = await this.push('desktop-pet.message', 'desktop-pet.chat', this.t.typed(this.userName, modelText), 'preempt',
+          { meta: { via: 'chat', text }, ...(images.blobs.length ? { blobs: images.blobs } : {}) });
+        this.chat.send(socket, e ? { t: 'sent', id, cursor: e.cursor } : { t: 'rejected', id, reason: s.notSent });
+        // the pet shows it beside Coo, as it shows what is typed or said there
+        if (e) this.server.sendPet({ t: 'said', via: 'chat', text, images: images.blobs.length, cursor: e.cursor });
+        return;
+      }
+      case 'now': {
+        if (!host?.promotePending || typeof msg.cursor !== 'number') return;
+        await host.promotePending(msg.cursor, 'interrupt');
+        return;
+      }
+      case 'withdraw': {
+        const cursor = msg.cursor;
+        if (!host?.withdrawPending || typeof cursor !== 'number') return;
+        if (!await host.withdrawPending(cursor)) {
+          this.chat.send(socket, { t: 'notice', text: s.tooLate });
+          return;
+        }
+        this.pendingChat.delete(cursor);
+        void this.record({ kind: 'withdrawn', cursor }, `撤回了 #${cursor}`);
+        this.chat.broadcast({ t: 'withdrawn', cursor });
+        this.server.sendPet({ t: 'said-withdrawn', cursor });
+        return;
+      }
+      case 'answer': return this.onAnswer(msg, 'chat');
+    }
+  }
+
+  /**
+   * The chat items of the last CHAT_PAGE_EVENTS events of this World, or of those before `before`,
+   * and the records among them about messages further back.
+   */
+  private chatPage(before?: number): { items: ReturnType<typeof chatHistory>; refs: ReturnType<typeof chatRefs>; more: boolean; before: number | null } {
+    const events = this.host!.store.range({ source: this.id, limit: CHAT_PAGE_EVENTS, ...(before !== undefined ? { toCursor: before - 1 } : {}) });
+    const more = events.length === CHAT_PAGE_EVENTS;
+    const first = events[0]?.cursor ?? 0;
+    const refs = chatRefs(events);
+    return {
+      items: chatHistory(events),
+      refs: { withdrawn: refs.withdrawn.filter((c) => c < first), delivered: refs.delivered.filter(([c]) => c < first) },
+      more, before: more ? first : null,
+    };
+  }
+
+  /** The open question changed: pages let only the one still open be answered. */
+  private setAsk(ask: PendingAsk | null): void {
+    this.ask = ask;
+    this.chat.broadcast({ t: 'ask', askId: ask?.id ?? null });
+  }
+
+  /* ---------- window ---------- */
+
+  get petUrl(): string {
+    return `${this.server.origin}/pet`;
+  }
+
+  openWindow(): void {
+    if (!this.windowHost || !this.server.port) return;
+    const managed = this.store.electron.executable();
+    this.windowHost.start(resolveHostCommand(this.server.windowUrl, this.cfg.window.electronFile, managed, this.t.window));
+  }
+
+  /* ---------- page protocol ---------- */
+
+  private snapshot(): Record<string, unknown> {
+    const syllableOn = this.opts.syllableSoundEnabled ? this.opts.syllableSoundEnabled() : true;
+    const baseSpeech = speechFor(this.cfg.speech);
+    return {
+      skin: this.cfg.skin,
+      roam: this.quiet?.roam ?? this.cfg.roam,
+      sound: syllableOn ? (this.quiet?.sound ?? this.cfg.sound) : false,
+      sounds: syllableOn ? this.cfg.sounds : { ...this.cfg.sounds, snore: false, talk: false },
+      speech: syllableOn ? baseSpeech : { ...baseSpeech, enabled: false },
+      theme: this.cfg.theme,
+      rememberPosition: this.cfg.rememberPosition,
+      // read by the page from `init` only
+      startX: this.cfg.rememberPosition ? this.cfg.petX : null,
+      hoverButtons: hoverButtonList(this.cfg.hoverButtons),
+      doubleClickChat: this.cfg.doubleClickChat,
+      scale: this.cfg.window.scale,
+      bubbleSize: this.cfg.window.bubbleSize,
+      fontSize: this.cfg.window.fontSize,
+      bubbleSpeed: this.cfg.window.bubbleSpeed,
+      glow: this.cfg.window.glow,
+      frameRate: this.cfg.window.frameRate,
+      lockFrameRate: this.cfg.window.lockFrameRate,
+      hideWhenFullscreen: this.cfg.window.hideWhenFullscreen,
+      language: this.appLanguage,
+      user: this.userName,
+      mic: this.micOpen(),
+      voice: this.voiceBrief(),
+      micDevice: this.cfg.asr.mic.deviceId,
+      status: this.status.status,
+      statusBubble: this.cfg.statusBubble,
+      saidBubbles: this.cfg.saidBubbles,
+      motionProfile: this.cfg.motionProfile ?? 'vivid',
+      playfulMode: this.cfg.playfulMode === true,
+      realtimeTouchVoice: this.opts.realtimeTouchVoice ? this.opts.realtimeTouchVoice() : false,
+      bot: this.botInfo(),
+    };
+  }
+
+  private botName(): string {
+    return this.opts.botName?.() ?? '';
+  }
+
+  private botInfo(): Record<string, unknown> {
+    const c = this.opts.controls;
+    let avatar: string | null = null;
+    try { if (this.opts.avatarFile) avatar = String(statSync(this.opts.avatarFile).mtimeMs); } catch { /* no avatar yet */ }
+    const pause = !!(c?.isPaused && c.setPaused);
+    const label = typeof c?.quitLabel === 'function' ? c.quitLabel() : c?.quitLabel;
+    const quitLabel = c?.quit ? label || this.ui.menu.quit : '';
+    return {
+      name: this.botName(),
+      avatar,
+      controls: !!c,
+      buttons: { pause, settings: !!c?.openSettings, dress: !!c?.openDress, quit: !!c?.quit, chat: !!c?.openChat },
+      paused: pause && c?.isPaused ? c.isPaused() : null,
+      quitLabel,
+      quitPrompt: quitLabel ? this.ui.menu.quitPrompt(quitLabel) : '',
+    };
+  }
+
+  private prefsSignature(): string {
+    const s = this.snapshot();
+    delete s.status;
+    // a talk key that opens the microphone sends each change by itself (setMicHeld): the signature keeps only that it does
+    if (this.micOnPress()) s.mic = 'press';
+    return JSON.stringify(s);
+  }
+
+  /** Config is a live object edited by the console; changes reach the pages within PREFS_SYNC_MS. */
+  private syncPrefs(): void {
+    this.segmenter.configure(this.segmentConfig());
+    const turnedOn = this.cfg.asr.enabled && !this.voiceEnabled;
+    this.voiceEnabled = this.cfg.asr.enabled;
+    if (!this.cfg.asr.enabled && this.runningEngine) void this.stopVoiceBackend();
+    else if (turnedOn || (this.cfg.asr.enabled && this.runningEngine && this.runningEngine !== this.engine())) void this.startVoiceBackend();
+    // the system recognizer serves one language; a new one needs a new helper
+    else if (this.cfg.asr.enabled && this.runningEngine === 'system' && this.system?.languageChanged) void this.startVoiceBackend();
+    // FunASR and Whisper load the model for one language and thread count
+    else if (this.cfg.asr.enabled && this.runningEngine && this.runningEngine !== 'system' && this.sherpa(this.runningEngine)?.configChanged) void this.startVoiceBackend();
+    // computer use switched off ends the engine process; the next call after it is switched on starts another
+    if (this.cuaSeen && !this.cfg.cua.enabled) void this.cua.switchedOff();
+    this.cuaSeen = this.cfg.cua.enabled;
+    void this.syncHotkey();
+    void this.syncTypeKey();
+    // the person changed what a quiet holds back: theirs wins
+    if (this.quiet && (this.cfg.sound !== this.quiet.base.sound || this.cfg.roam !== this.quiet.base.roam)) this.endQuiet();
+    this.server.syncOverlay();
+    const paused = this.opts.controls?.isPaused?.() ?? false;
+    if (paused !== this.pausedShown) { this.pausedShown = paused; this.chat.broadcast({ t: 'paused', paused }); }
+    const bot = this.botName();
+    if (bot !== this.botShown) { this.botShown = bot; this.chat.broadcast({ t: 'bot', bot }); }
+    const key = this.prefsSignature();
+    if (key === this.prefsKey) return;
+    this.prefsKey = key;
+    this.server.broadcast({ t: 'prefs', ...this.snapshot() });
+  }
+
+  private micWanted(): boolean {
+    const phase = this.backendState()?.phase;
+    return this.cfg.asr.enabled && (phase === 'running');
+  }
+
+  /** Hold mode with `asr.mic.openOnPress`: the microphone is open only around a held talk key. */
+  private micOnPress(): boolean {
+    return this.cfg.asr.mic.mode === 'hold' && this.cfg.asr.mic.openOnPress;
+  }
+
+  /** The pet page keeps the microphone open: whenever voice input can hear, or only around a held talk key (`micOnPress`). */
+  private micOpen(): boolean {
+    return this.micWanted() && (!this.micOnPress() || this.micHeld);
+  }
+
+  private setMicHeld(on: boolean): void {
+    if (this.micReleaseTimer) clearTimeout(this.micReleaseTimer);
+    this.micReleaseTimer = null;
+    if (this.micHeld === on) return;
+    this.micHeld = on;
+    this.server.sendPet({ t: 'prefs', mic: this.micOpen() });
+  }
+
+  private releaseMicSoon(): void {
+    if (!this.micHeld || this.micReleaseTimer) return;
+    this.micReleaseTimer = setTimeout(() => this.setMicHeld(false), MIC_RELEASE_MS);
+  }
+
+  /** What the pet's microphone button shows: switched on, able to hear, and why not. */
+  private voiceBrief(): Record<string, unknown> {
+    const b = this.backendState();
+    const ready = b?.phase === 'running';
+    return {
+      enabled: this.cfg.asr.enabled,
+      ready,
+      detail: ready ? null : b?.phase === 'starting' ? this.ui.voice.starting : b?.detail ?? this.ui.voice.notRunning,
+      hint: this.talkHint(),
+      mode: this.cfg.asr.mic.mode,
+      key: hotkeyBadge(this.cfg.asr.mic.hotkey),
+    };
+  }
+
+  private saveSkin(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') return;
+    const skin = raw as PetSkin;
+    this.opts.persist({ skin });
+    this.syncPrefs();
+  }
+
+  private savePrefs(prefs: Record<string, unknown>): void {
+    const patch: DeepPartial<DesktopPetConfigSection> = {};
+    if (prefs.roam === 'free' || prefs.roam === 'calm' || prefs.roam === 'off') patch.roam = prefs.roam as RoamMode;
+    if (typeof prefs.sound === 'boolean') patch.sound = prefs.sound;
+    // the menu's sound or roam button during a quiet: the person's choice, kept, and the quiet is over
+    if (this.quiet && (patch.roam !== undefined || patch.sound !== undefined)) this.endQuiet();
+    if (prefs.theme === 'dark' || prefs.theme === 'light') patch.theme = prefs.theme as PetTheme;
+    if (typeof prefs.scale === 'number' && Number.isFinite(prefs.scale)) {
+      patch.window = { ...patch.window, scale: Math.round(Math.min(SCALE_MAX, Math.max(SCALE_MIN, prefs.scale)) * 20) / 20 };
+    }
+    if (prefs.motionProfile === 'eco' || prefs.motionProfile === 'balanced' || prefs.motionProfile === 'vivid') patch.motionProfile = prefs.motionProfile;
+    if (typeof prefs.playfulMode === 'boolean') patch.playfulMode = prefs.playfulMode;
+    if (typeof prefs.mic === 'boolean') patch.asr = { enabled: prefs.mic };
+    if (Array.isArray(prefs.hoverButtons)) {
+      const ids = prefs.hoverButtons.filter((id): id is string => typeof id === 'string' && (PET_ACTIONS as readonly string[]).includes(id));
+      patch.hoverButtons = hoverButtonList(ids.slice(0, MAX_HOVER_BUTTONS).join(',')).join(',');
+    }
+    const mic = prefs.micSettings as Record<string, unknown> | undefined;
+    if (mic && typeof mic === 'object') {
+      const m: { mode?: MicMode; hotkey?: string; deviceId?: string; openOnPress?: boolean } = {};
+      if (mic.mode === 'hold' || mic.mode === 'toggle' || mic.mode === 'always') m.mode = mic.mode;
+      if (typeof mic.hotkey === 'string' && parseHotkey(mic.hotkey)) m.hotkey = mic.hotkey;
+      if (typeof mic.deviceId === 'string') m.deviceId = mic.deviceId;
+      if (typeof mic.openOnPress === 'boolean') m.openOnPress = mic.openOnPress;
+      patch.asr = { ...patch.asr, mic: m };
+    }
+    if (Object.keys(patch).length) this.opts.persist(patch);
+    if (typeof prefs.mic === 'boolean' && prefs.mic) void this.startVoiceBackend();
+    this.syncPrefs();
+  }
+
+  /**
+   * Called only from `stop`, so config.json changes at most once a run: with `rememberPosition` on it
+   * stores the last reported position, with it off it clears a stored one. A failed write leaves
+   * the stored position as it was.
+   */
+  private savePosition(): void {
+    const x = this.cfg.rememberPosition ? this.standX ?? this.cfg.petX : null;
+    if (x === this.cfg.petX) return;
+    try {
+      this.opts.persist({ petX: x });
+    } catch (err) {
+      this.log?.warn(`桌宠位置没有保存:${(err as Error).message}`);
+    }
+  }
+
+  private onPage(msg: PageMessage): void {
+    switch (msg.t) {
+      case 'figure': return this.onFigure(msg);
+      case 'hello': {
+        const s = msg.screen as { w?: unknown; h?: unknown } | undefined;
+        if (s && typeof s.w === 'number' && typeof s.h === 'number') this.screen = { w: s.w, h: s.h };
+        return;
+      }
+      case 'arrived':
+      case 'interrupted': {
+        const w = this.walks.get(String(msg.walkId));
+        if (!w) return;
+        this.walks.delete(String(msg.walkId));
+        clearTimeout(w.timer);
+        const at = typeof msg.x === 'number' ? pct(msg.x) : '?';
+        const t = this.t;
+        // what stopped a figure's own move is its body's word, kept short
+        const by = String(msg.by).slice(0, 40);
+        const name = w.target;
+        w.resolve(msg.t === 'arrived' ? (name === undefined ? t.walkArrived(at) : t.moveArrived(name, at))
+          : w.stopping ? (name === undefined ? t.walkStopped(at) : t.moveStopped(name, at))
+          : msg.by === 'drag' ? (name === undefined ? t.walkGrabbed(at, this.userName) : t.moveGrabbed(name, at, this.userName))
+          : name === undefined ? t.walkReplaced(at, by) : t.moveFailed(name, at, by));
+        return;
+      }
+      case 'answer': return this.onAnswer(msg, 'pet');
+      case 'visibility': this.petHidden = msg.hidden === true; return;
+      case 'text': {
+        const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 500) : '';
+        if (text) {
+          this.voiceSyncBridge()?.hush?.('user-barge-in');
+          void this.push('desktop-pet.message', `desktop-pet.text`, this.t.typed(this.userName, text), 'preempt', { meta: { via: 'bubble', text } });
+        }
+        return;
+      }
+      case 'expand': {
+        const text = typeof msg.text === 'string' ? msg.text.slice(0, CHAT_TEXT_MAX) : '';
+        this.draft = text;
+        if (this.chat.size) { this.chat.broadcast({ t: 'draft', text }); this.draft = null; }
+        this.opts.controls?.openChat?.();
+        return;
+      }
+      case 'touch': return this.onTouch(msg);
+      case 'mic': {
+        this.micState = { state: String(msg.state), detail: typeof msg.detail === 'string' ? msg.detail : null };
+        // a closed microphone sends no more frames: the meter drops to silence
+        if (this.micState.state !== 'on') {
+          this.level = -100;
+          this.voiceFrame({ type: 'level', level: this.level, speaking: false, open: this.gateOpen() });
+        }
+        return;
+      }
+      case 'prefs': return this.savePrefs(msg);
+      case 'position': {
+        if (typeof msg.x === 'number' && Number.isFinite(msg.x)) this.standX = Math.min(1, Math.max(0, msg.x));
+        return;
+      }
+      case 'devices': {
+        const list = Array.isArray(msg.list) ? msg.list : [];
+        this.devices = list
+          .filter((d): d is { id: string; label: string } => !!d && typeof (d as { id?: unknown }).id === 'string')
+          .map((d) => ({ id: d.id, label: typeof d.label === 'string' ? d.label : '' }));
+        return;
+      }
+      case 'confirmed': {
+        const c = this.confirms.get(String(msg.id));
+        if (!c) return;
+        this.confirms.delete(String(msg.id));
+        clearTimeout(c.timer);
+        c.resolve(msg.index === 0 ? 'yes' : msg.index === c.choices - 1 ? 'no' : msg.index === 1 ? 'always' : 'dismissed');
+        return;
+      }
+      case 'control': return this.onControl(String(msg.action));
+      case 'dialog': {
+        const dialog = this.dialogs.get(String(msg.id));
+        if (!dialog) return;
+        const answer: PetDialogAnswer = typeof msg.index === 'number' ? { index: msg.index }
+          : typeof msg.text === 'string' ? { text: msg.text.slice(0, 2000) }
+          : msg.alt ? { alt: true } : msg.closed ? { closed: true } : { done: true };
+        if (!dialog.accept(answer)) return;
+        dialog.remember(answer);
+        this.dialogs.delete(String(msg.id));
+        dialog.settle(answer);
+        return;
+      }
+      case 'commit': return this.commitSpeech();
+      case 'cancel': return this.cancelSpeech();
+      case 'sync-trace': {
+        if (msg.entry && typeof msg.entry === 'object') {
+          this.syncTrace.push(msg.entry as Record<string, unknown>);
+          if (this.syncTrace.length > 128) this.syncTrace.shift();
+        }
+        return;
+      }
+    }
+  }
+
+  private onControl(action: string): void {
+    const c = this.opts.controls;
+    if (!c) return;
+    if (action === 'pause' || action === 'resume') c.setPaused?.(action === 'pause');
+    else if (action === 'settings') c.openSettings?.();
+    else if (action === 'dress') c.openDress?.();
+    else if (action === 'chat') c.openChat?.();
+    else if (action === 'quit') c.quit?.();
+    this.syncPrefs();
+  }
+
+  /**
+   * Asks the person in a bubble with two choices, the first one meaning yes, or three, the middle one
+   * meaning yes and from now on. Answers never reach the bot as events; the caller gets them.
+   */
+  confirm(question: string, choices: [yes: string, no: string] | [yes: string, always: string, no: string]): Promise<ConfirmResult> {
+    const id = nextId('k');
+    if (!this.server.sendPet({ t: 'confirm', id, question, options: choices })) return Promise.resolve('unavailable');
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.confirms.delete(id); resolve('timeout'); }, CONFIRM_TIMEOUT_MS);
+      this.confirms.set(id, { resolve, timer, choices: choices.length });
+    });
+  }
+
+  /**
+   * Shows one step of a conversation in the bubble; see `PetDialog`. Nothing reaches the bot: the
+   * caller gets the answer. Steps wait for as long as the person takes; a step with nothing to
+   * answer ends once its line has been read.
+   */
+  dialog(d: PetDialog): PetDialogHandle {
+    const id = nextId('d');
+    const vocab = this.vocab();
+    const { actions } = parseActions(d.actions ?? [], vocab);
+    // a card's words go through the same vocabulary as the line's
+    const input = d.input?.kind === 'choices'
+      ? { ...d.input, options: d.input.options.map((o) => (o.actions ? { ...o, actions: parseActions(o.actions, vocab).actions } : o)) }
+      : d.input;
+    let settle: (a: PetDialogAnswer) => void = () => {};
+    const answer = new Promise<PetDialogAnswer>((resolve) => { settle = resolve; });
+    if (!this.server.sendPet({ t: 'dialog', id, ...d, input, actions })) settle({ unavailable: true });
+    else {
+      const activeInput = input ? structuredClone(input) : undefined;
+      const closable = d.closable === true;
+      this.dialogs.set(id, { settle, accept: (a) => {
+        if ('closed' in a) return closable;
+        if ('index' in a) {
+          if (activeInput?.kind !== 'buttons' && activeInput?.kind !== 'choices') return false;
+          const count = activeInput.options.length + (activeInput.kind === 'choices' ? activeInput.more?.options.length ?? 0 : 0);
+          return Number.isInteger(a.index) && a.index >= 0 && a.index < count;
+        }
+        if ('text' in a) return activeInput?.kind === 'text';
+        if ('alt' in a) return activeInput?.kind === 'text' && !!activeInput.alt;
+        return 'done' in a && !activeInput;
+      }, remember: (a) => {
+        if ('index' in a) this.admittedDialogAnswers.set(a, { text: '[guide answer] The user selected option ' + (a.index + 1) + '.', input: snapshotGuideChoices(activeInput) });
+        else if ('text' in a && activeInput?.kind === 'text' && !activeInput.secret) {
+          this.admittedDialogAnswers.set(a, { text: '[guide answer] The user wrote: ' + a.text });
+        }
+      } });
+    }
+    // a page that never reports back (a tab put to sleep) does not hold a line with nothing to answer forever
+    if (!d.input && this.dialogs.has(id)) {
+      const timer = setTimeout(() => this.dialogs.get(id)?.settle({ done: true }), 5000 + d.text.length / DIALOG_CPS * 1000);
+      void answer.finally(() => { clearTimeout(timer); this.dialogs.delete(id); });
+    }
+    return {
+      answer,
+      update: (patch) => { if (this.dialogs.has(id)) this.server.sendPet({ t: 'dialog-update', id, ...patch }); },
+      close: () => {
+        const s = this.dialogs.get(id);
+        this.dialogs.delete(id);
+        this.server.sendPet({ t: 'dialog-close', id });
+        s?.settle({ done: true });
+      },
+    };
+  }
+
+  /** Dresses the body in `patch` over the skin as it is, and saves it, as a pick on the dressing page does. */
+  dress(patch: Partial<PetSkin>): void {
+    this.saveSkin({ ...this.cfg.skin, ...patch });
+  }
+
+  private onPageGone(): void {
+    this.log?.info('桌宠页面断开');
+    for (const [id, d] of this.dialogs) { d.settle({ unavailable: true }); this.dialogs.delete(id); }
+    for (const [id, w] of this.walks) { clearTimeout(w.timer); w.resolve(this.t.walkWindowGone); this.walks.delete(id); }
+    for (const [id, c] of this.confirms) { clearTimeout(c.timer); c.resolve('unavailable'); this.confirms.delete(id); }
+    this.segmenter.flush();
+    if (this.wasSpeaking) this.wasSpeaking = false;
+  }
+
+  /** An answer from the pet's bubble or the chat page; an answer from the page closes the bubble. */
+  private onAnswer(msg: Record<string, unknown>, from: 'pet' | 'chat'): void {
+    const ask = this.ask;
+    if (!ask || ask.id !== msg.askId) return;
+    if (msg.dismissed) {
+      this.setAsk(null);
+      void this.push('desktop-pet.answer', 'desktop-pet.answer', '[answer] The user dismissed the question.', 'debounce', { meta: { askId: ask.id, dismissed: true } }, true);
+      return;
+    }
+    const index = typeof msg.index === 'number' && ask.options[msg.index] !== undefined ? msg.index : null;
+    const text = ask.allowOwn && typeof msg.text === 'string' ? msg.text.trim().slice(0, 500) : '';
+    if (index === null && !text) return;
+    this.setAsk(null);
+    if (from === 'chat') this.server.sendPet({ t: 'ask-close', id: ask.id });
+    const prefix = index !== null ? '[answer] The user selected option ' : '[answer] The user wrote: ';
+    const userValue = index !== null ? String(index + 1) : text;
+    const line = prefix + userValue + (index !== null ? '.' : '');
+    void this.push('desktop-pet.answer', 'desktop-pet.answer', line, 'flush',
+      { meta: { askId: ask.id, ...(index !== null ? { index } : { text }) } }, { start: prefix.length, end: prefix.length + userValue.length });
+  }
+
+  private onTouch(msg: PageMessage): void {
+    if (!this.cfg.touch.enabled) return;
+    const kind = String(msg.kind);
+    if (kind === 'grab') return;
+    if (kind === 'crash' && this.touch && (this.touch.kind === 'throw' || this.touch.kind === 'drop')) {
+      this.touch.crashed = true;
+      return;
+    }
+    if (kind === 'shake' && this.touch && (this.touch.kind === 'throw' || this.touch.kind === 'drop')) {
+      this.touch.shaken = true;
+      return;
+    }
+    const zone = typeof msg.zone === 'string' && msg.zone.trim() ? msg.zone.trim() : null;
+    const sensitive = msg.sensitive === true || msg.sensitivity === 'sensitive' || msg.sensitivity === 'high';
+    const sensitivity = normalizeSensitivity(msg.sensitivity, sensitive);
+    const durationMs = typeof msg.durationMs === 'number' && Number.isFinite(msg.durationMs) && msg.durationMs > 0 ? Math.round(msg.durationMs) : 0;
+    let shaken = msg.shaken === true;
+    let inheritedLocalVoice = false;
+    const perch = typeof msg.perch === 'string' && msg.perch.trim() ? msg.perch.trim() : null;
+    if ((kind === 'throw' || kind === 'drop') && this.touch?.kind === 'shake') {
+      inheritedLocalVoice = this.touch.localVoice;
+      clearTimeout(this.touch.timer);
+      this.touch = null;
+      shaken = true;
+    }
+    const mergeMs = this.opts.realtimeTouchVoice?.() ? TOUCH_MERGE_REALTIME_MS : TOUCH_MERGE_MS;
+    if (this.touch && this.touch.kind === kind && this.touch.zone === zone && kind !== 'throw' && kind !== 'drop') {
+      this.touch.count++;
+      this.touch.durationMs += durationMs;
+      this.touch.sensitivity = maxSensitivity(this.touch.sensitivity, sensitivity);
+      this.touch.sensitive ||= sensitive;
+      this.touch.woke ||= msg.woke === true;
+      this.touch.asleep ||= msg.asleep === true;
+      this.touch.shaken ||= shaken;
+      this.touch.localVoice = this.touch.localVoice || msg.localVoice === true;
+      clearTimeout(this.touch.timer);
+      this.touch.timer = setTimeout(() => this.flushTouch(), mergeMs);
+      return;
+    }
+    if (this.touch) this.flushTouch();
+    this.touch = {
+      kind, zone, sensitivity, sensitive, count: 1, durationMs,
+      woke: msg.woke === true, asleep: msg.asleep === true, crashed: false, shaken, perch,
+      localVoice: inheritedLocalVoice || msg.localVoice === true,
+      x: typeof msg.x === 'number' ? msg.x : null,
+      timer: setTimeout(() => this.flushTouch(), mergeMs),
+    };
+  }
+
+  private flushTouch(): void {
+    const t = this.touch;
+    this.touch = null;
+    if (!t) return;
+    clearTimeout(t.timer);
+    const u = this.userName;
+    const m = this.t;
+    let text: string;
+    switch (t.kind) {
+      case 'poke': text = t.woke ? m.pokedAwake(u, t.zone) : m.poked(u, t.count, t.zone, t.sensitivity); break;
+      case 'pet': text = t.asleep ? m.pettedAsleep(u, t.zone, t.durationMs) : m.petted(u, t.count, t.zone, t.durationMs, t.sensitivity); break;
+      case 'pinch': text = m.pinched(u, t.zone, t.durationMs, t.woke); break;
+      case 'shake': text = m.shaken(u); break;
+      case 'throw': text = m.thrown(u, t.crashed, t.shaken); break;
+      case 'drop': text = m.dropped(u, t.x !== null && this.screen ? pct(t.x / this.screen.w) : null, t.crashed, t.perch, t.shaken); break;
+      case 'crash': text = m.crashed; break;
+      default: return;
+    }
+    const touchMeta = {
+      kind: t.kind, count: t.count, woke: t.woke, crashed: t.crashed,
+      ...(t.zone ? { zone: t.zone } : {}),
+      ...(t.sensitivity !== 'normal' ? { sensitivity: t.sensitivity, sensitive: true } : (t.sensitive ? { sensitive: true } : {})),
+      ...(t.durationMs > 0 ? { durationMs: t.durationMs } : {}),
+      ...(t.shaken ? { shaken: true } : {}),
+      ...(t.perch ? { perch: t.perch } : {}),
+    };
+    const decision = this.opts.onTouch?.({ ...touchMeta, localVoice: t.localVoice }, Date.now());
+    const baseWakes = !this.touchWoke && !t.localVoice && decision?.suppressBaseWake !== true && touchWakes(this.cfg.touch, t.kind, t.sensitivity);
+    const wakes = baseWakes || (!this.touchWoke && decision?.wakeNow === true);
+    if (wakes) this.touchWoke = true;
+    const trigger = wakes ? (decision?.wakeTrigger ?? 'debounce') : 'piggyback';
+    const archiveOnly = !wakes && decision?.archiveOnly === true;
+    void this.push('desktop-pet.touch', 'desktop-pet.touch', m.touch(text), trigger,
+      {
+        meta: { touch: touchMeta },
+        ...(archiveOnly ? { deliver: false } : {}),
+      });
+  }
+
+  /**
+   * The person's local time an event happened, before its text: `[HH:MM] `, and `[MM-DD <weekday> HH:MM] ` for the
+   * first event of a run and the first on a new date, so the bot knows the date without a clock in its prefix.
+   * The weekday is short, in the model-text language (周日, Sun).
+   */
+  private stamp(now = new Date()): string {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat(this.t.dateLocale, { timeZone: this.opts.timezone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' })
+      .formatToParts(now).map((p) => [p.type, p.value]));
+    const day = `${parts.year}-${parts.month}-${parts.day}`;
+    const time = shortTime(this.opts.timezone, now);
+    if (day === this.stampDay) return `[${time}] `;
+    this.stampDay = day;
+    return `[${parts.month}-${parts.day} ${parts.weekday} ${time}] `;
+  }
+
+  /**
+   * Delivers an event to the bot. `meta` carries what the chat page shows of it; the person's
+   * messages stay pending on the page until Core reports them delivered.
+   */
+  /** Pushes a Core-originated continuation wake after restart for a verified resumable CUA task. */
+  async pushContinuationResume(text: string, meta: Record<string, unknown>): Promise<boolean> {
+    const e = await this.push('desktop-pet.message', 'desktop-pet.resume', text, 'flush', { meta: { via: 'resume', ...meta } });
+    return e !== null;
+  }
+
+  /** Publishes only a validated, non-secret answer received from the dialog page. */
+  publishDialogAnswer(answer: PetDialogAnswer, step = ''): boolean {
+    const admitted = this.admittedDialogAnswers.get(answer);
+    this.admittedDialogAnswers.delete(answer);
+    if (!admitted) return false;
+    const original = admitted.text;
+    const knownSteps = new Set(['language', 'hello', 'name', 'source', 'persona-pick', 'roam', 'wake',
+      'vendor', 'model', 'key', 'chatgpt', 'voice-download', 'talk', 'buttons', 'persona', 'finish']);
+    const subject = knownSteps.has(step) ? ` For ${step},` : '';
+    const selectedPrefix = '[guide answer] The user selected option ';
+    const typedPrefix = '[guide answer] The user wrote: ';
+    const selected = original.startsWith(selectedPrefix);
+    const value = selected ? original.slice(selectedPrefix.length, -1) : original.slice(typedPrefix.length);
+    if (!value || (!selected && !original.startsWith(typedPrefix))) return false;
+    const index = selected ? Number(value) - 1 : -1;
+    const prefix = `[guide answer]${subject} The user ${selected ? 'selected option ' : 'wrote: '}`;
+    const meaning = selected ? guideChoiceMeaning(step, index, admitted.input) : undefined;
+    const suffix = selected ? (meaning ? ' (' + meaning + ').' : '.') : '';
+    const text = prefix + value + suffix;
+    void this.push('desktop-pet.guide-answer', 'desktop-pet.guide-answer', text, 'debounce', {}, { start: prefix.length, end: prefix.length + value.length });
+    return true;
+  }
+
+  /** Admits one-time speech receipts produced by this World. */
+  admitSayReceipt(outcome: ToolOutcome): boolean {
+    const expected = this.admittedSayReceipts.get(outcome);
+    if (expected === undefined) return false;
+    this.admittedSayReceipts.delete(outcome);
+    return outcome.text === expected;
+  }
+
+  /** Admits the fixed receipt produced after the pet accepted a question. */
+  admitAskReceipt(outcome: ToolOutcome): boolean {
+    if (!this.admittedAskReceipts.has(outcome)) return false;
+    this.admittedAskReceipts.delete(outcome);
+    return outcome.text === '[pet_ask] Question displayed; the answer arrives as an event.';
+  }
+
+  /** Admits only the one-time receipt from a pet action that the page accepted. */
+  admitActReceipt(outcome: ToolOutcome): boolean {
+    const expected = this.admittedActReceipts.get(outcome);
+    if (expected === undefined) return false;
+    this.admittedActReceipts.delete(outcome);
+    return outcome.failed !== true && outcome.text === expected;
+  }
+
+  /** Admits only a pending question's validated, one-time UI answer. */
+  admitUserAnswer(event: object): false | SourceMapSpan[] {
+    const spans = this.admittedAnswers.get(event);
+    this.admittedAnswers.delete(event);
+    return spans ?? false;
+  }
+
+  private async push(
+    type: string, senderKey: string, text: string, trigger: TriggerMode,
+    extra: { meta?: Record<string, unknown>; blobs?: BlobInput[]; deliver?: boolean } = {},
+    admittedAnswer: false | true | { start: number; end: number } = false,
+  ): Promise<EventEnvelope | null> {
+    const host = this.host;
+    if (!host) return null;
+    try {
+      const { deliver, ...eventExtra } = extra;
+      const directUserInput = type === 'desktop-pet.message' || type === 'desktop-pet.speech' || type === 'desktop-pet.touch';
+      if (type === 'desktop-pet.message' || type === 'desktop-pet.speech') {
+        const cleaned = text.replace(/^\[(?:typed|heard)\]\s*[^:：]{1,24}[:：]\s*/, '').trim();
+        if (cleaned) this.lastUserInputText = cleaned.slice(0, 120);
+      }
+      const stamp = this.stamp();
+      const event = { type, source: this.id, senderKey, ts: nowIso(this.opts.timezone), text: stamp + text,
+        ...(directUserInput || admittedAnswer ? { dependencyOrigin: 'user-input' as const } : {}), ...eventExtra };
+      if (admittedAnswer) {
+        const range = admittedAnswer === true ? { start: 0, end: text.length } : admittedAnswer;
+        const start = stamp.length + range.start;
+        const end = stamp.length + range.end;
+        const spans: SourceMapSpan[] = [];
+        const add = (from: number, to: number, origin: 'user-input' | 'core-generated') => {
+          if (to > from) spans.push({ start: from, end: to, digest: digestText(event.text.slice(from, to)), origin });
+        };
+        add(0, start, 'core-generated');
+        add(start, end, 'user-input');
+        add(end, event.text.length, 'core-generated');
+        this.admittedAnswers.set(event, spans);
+      }
+      const e = await host.pushEvent(event, deliver === false ? { deliver: false } : { trigger });
+      const item = chatItem(e);
+      if (!item) return e;
+      const pending = item.kind === 'user' && e.contextDelivery === 'deliver';
+      if (pending) this.pendingChat.add(e.cursor);
+      this.chat.broadcast({ t: 'item', item, ...(pending ? { pending: true } : {}) });
+      return e;
+    } catch (err) {
+      this.log?.warn(`事件没能送出:${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  /** Stores what the pet said or did for the chat page; never delivered to the bot. Resolves to its cursor. */
+  private async record(meta: Record<string, unknown>, text: string, blobs: BlobInput[] = []): Promise<number | null> {
+    const host = this.host;
+    if (!host) return null;
+    try {
+      const e = await host.pushEvent({ type: SELF_TYPE, source: this.id, senderKey: SELF_TYPE, ts: nowIso(this.opts.timezone), text, meta, ...(blobs.length ? { blobs } : {}) }, { deliver: false });
+      const item = chatItem(e);
+      if (item) this.chat.broadcast({ t: 'item', item });
+      return e.cursor;
+    } catch (err) {
+      this.log?.warn(`对话记录没能保存:${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  /* ---------- voice ---------- */
+
+  /** The model files of a sherpa-onnx engine, or why they are not there. */
+  private sherpaModel(engine: SherpaEngine): { paths: Record<string, string> } | { missing: string } {
+    const slot = this.store[engine];
+    if (slot.state().phase !== 'ready') return { missing: this.ui.voice.modelMissing(Math.round(slot.bytes / 1048576)) };
+    return { paths: slot.paths() };
+  }
+
+  /** The engine in force (`asrEngineFor`). */
+  engine(): AsrEngine {
+    return asrEngineFor(this.cfg.asr.engine, this.appLanguage, systemRecognizerSupported());
+  }
+
+  /** The sherpa-onnx engine whose model voice input downloads: the one in force, else the app language's. */
+  private modelEngine(): SherpaEngine {
+    const engine = this.engine();
+    return engine === 'system' ? asrEngineFor('', this.appLanguage, false) as SherpaEngine : engine;
+  }
+
+  private sherpa(engine: SherpaEngine): SherpaAsr | null {
+    return engine === 'whisper' ? this.whisper : this.funasr;
+  }
+
+  private recognizer(engine = this.engine()): SherpaAsr | SystemRecognizer | null {
+    return engine === 'system' ? this.system : this.sherpa(engine);
+  }
+
+  /** The recognition language: the set one, else the app language's ISO 639-1 code; FunASR and Whisper read a code they do not take as `auto`. */
+  private asrLanguage(): string {
+    return this.cfg.asr.language || this.appLanguage.split('-')[0]!;
+  }
+
+  /** One finished 16 kHz mono utterance from outside the microphone path, such as the browser's tab audio. */
+  async transcribePcm(pcm: Int16Array): Promise<TranscribeResult> {
+    if (!this.cfg.asr.enabled) return { text: '', ms: 0, error: this.ui.voice.notRunning };
+    const recognizer = this.recognizer();
+    if (!recognizer) return { text: '', ms: 0, error: this.ui.voice.notRunning };
+    await recognizer.start();
+    const result = await recognizer.transcribe(pcm);
+    return result.text && looksHallucinated(result.text) ? { ...result, text: '' } : result;
+  }
+
+  private backendState(): SherpaState | SystemRecognizerState | null {
+    return this.recognizer()?.state() ?? null;
+  }
+
+  /** Starts the engine in force and stops the one that ran before. */
+  async startVoiceBackend(): Promise<SherpaState | SystemRecognizerState | null> {
+    const generation = this.voiceGeneration;
+    await this.voiceStopping;
+    if (generation !== this.voiceGeneration || !this.cfg.asr.enabled) return this.backendState();
+    const engine = this.engine();
+    const recognizer = this.recognizer(engine);
+    if (!recognizer) return null;
+    if (this.runningEngine !== engine) {
+      if (this.runningEngine) await this.recognizer(this.runningEngine)?.stop();
+      if (generation !== this.voiceGeneration || !this.cfg.asr.enabled || engine !== this.engine()) return this.backendState();
+      this.runningEngine = engine;
+    }
+    await recognizer.start();
+    if (generation === this.voiceGeneration) this.syncPrefs();
+    return this.backendState();
+  }
+
+  private stopVoiceBackend(): Promise<void> {
+    this.voiceGeneration++;
+    if (this.voiceStopping) return this.voiceStopping;
+    const engine = this.runningEngine;
+    this.runningEngine = null;
+    const stopped = ((engine ? this.recognizer(engine)?.stop() : undefined) ?? Promise.resolve()).finally(() => {
+      this.voiceStopping = null;
+      this.syncPrefs();
+    });
+    this.voiceStopping = stopped;
+    return stopped;
+  }
+
+  /* ---------- talk key ---------- */
+
+  /** Audio reaches the segmenter only while this is true. */
+  private gateOpen(): boolean {
+    return this.cfg.asr.mic.mode === 'always' || this.talking;
+  }
+
+  /**
+   * While the talk key is held everything counts as speech: the segmenter never waits for a
+   * loud onset or cuts at a pause, and releasing the key ends the utterance.
+   */
+  private segmentConfig(): SegmentConfig {
+    const seg = this.cfg.asr.segment;
+    return this.cfg.asr.mic.mode === 'hold' ? { ...seg, thresholdDb: -Infinity, minSpeechMs: 0 } : seg;
+  }
+
+  /** Starts, restarts or stops the key watcher to match the configured mode and key. */
+  private async syncHotkey(): Promise<void> {
+    const { mode, hotkey } = this.cfg.asr.mic;
+    const key = mode === 'always' || !this.host ? '' : `${mode}:${hotkey}`;
+    if (key === this.hotkeyKey) return;
+    this.hotkeyKey = key;
+    this.keyWatcher?.stop();
+    this.keyWatcher = null;
+    this.hotkeyProblem = null;
+    this.setTalking(false);
+    if (!key) return;
+    const parsed = parseHotkey(hotkey);
+    const watch = this.opts.watchHotkey ?? watchHotkey;
+    const watcher = parsed ? await watch(parsed, (down) => this.onTalkKey(down), HOTKEY_POLL_MS, () => this.onTalkTap(), this.ui.hotkey) : this.ui.voice.badKey(hotkey);
+    if (key !== this.hotkeyKey) { if (typeof watcher !== 'string') watcher.stop(); return; }
+    if (typeof watcher === 'string') {
+      this.hotkeyProblem = watcher;
+      this.log?.warn(`说话键不可用,暂不识别说话:${watcher}`);
+    } else this.keyWatcher = watcher;
+  }
+
+  /** Starts, restarts or stops the typing key's watcher to match `typeKey`; a press opens the pet's typing box. */
+  private async syncTypeKey(): Promise<void> {
+    const { enabled, hotkey } = this.cfg.typeKey;
+    const key = enabled && this.host ? hotkey : '';
+    if (key === this.typeKeyKey) return;
+    this.typeKeyKey = key;
+    this.typeWatcher?.stop();
+    this.typeWatcher = null;
+    this.typeKeyProblem = null;
+    if (!key) return;
+    const parsed = parseHotkey(hotkey);
+    const watch = this.opts.watchHotkey ?? watchHotkey;
+    const text = { ...this.ui.hotkey, ...this.ui.typeKey };
+    // a hidden pet stays hidden: its typing box would open out of sight
+    const onPress = (down: boolean) => { if (down && !this.petHidden) this.server.sendPet({ t: 'type' }); };
+    const watcher = parsed ? await watch(parsed, onPress, HOTKEY_POLL_MS, undefined, text) : this.ui.voice.badKey(hotkey);
+    if (key !== this.typeKeyKey) { if (typeof watcher !== 'string') watcher.stop(); return; }
+    if (typeof watcher === 'string') {
+      this.typeKeyProblem = watcher;
+      this.log?.warn(`打字键不可用:${watcher}`);
+    } else this.typeWatcher = watcher;
+  }
+
+  /** One line telling the person how to be heard. */
+  private talkHint(): string {
+    const { hotkey } = this.cfg.asr.mic;
+    const ui = this.ui, v = ui.voice;
+    const key = comboLabel(hotkey, process.platform, ui), { taps } = splitTaps(hotkey);
+    const mode = this.cfg.asr.mic.mode;
+    if (mode === 'always') return v.always;
+    if (this.hotkeyProblem) return v.keyProblem(this.hotkeyProblem);
+    if (mode === 'toggle') return taps > 1 ? v.toggleTaps(hotkeyLabel(hotkey, process.platform, ui), taps) : v.toggle(key);
+    return taps > 1 ? v.holdTaps(key, taps) : v.hold(key);
+  }
+
+  /** A quick tap before the held press: the pet perks up, so the hold that follows feels answered at once. */
+  private onTalkTap(): void {
+    if (this.talking || !this.cfg.asr.enabled || !this.micWanted()) return;
+    this.server.sendPet({ t: 'listen', phase: 'ready' });
+  }
+
+  private onTalkKey(down: boolean): void {
+    if (this.cfg.asr.mic.mode === 'hold') this.setTalking(down);
+    else if (down) this.setTalking(!this.talking);
+  }
+
+  private setTalking(on: boolean): void {
+    if (this.talking === on) return;
+    this.talking = on;
+    this.voiceFrame({ type: 'gate', open: on });
+    if (!on) this.releaseMicSoon();
+    if (!this.cfg.asr.enabled || !this.micWanted()) return;
+    if (on) {
+      const bridge = this.voiceSyncBridge() as { hush?: (reason?: string) => void } | null;
+      bridge?.hush?.('user-barge-in');
+      this.listenOpen = true;
+      // the microphone opens only now: the first frame that reaches the World starts the listening (onAudio)
+      if (this.micOnPress()) this.setMicHeld(true);
+      else this.server.sendPet({ t: 'listen', phase: 'start' });
+      return;
+    }
+    const tail = this.segmenter.flush();
+    if (tail) this.enqueue(tail);
+    this.wasSpeaking = false;
+    this.schedulePack();
+  }
+
+  /**
+   * The listening bubble's cancel button (hold and toggle): what the bubble shows is dropped,
+   * nothing goes to the bot, and the bubble closes. A held talk key's release that follows finds
+   * nothing to send; a switched-on one is switched off.
+   */
+  private cancelSpeech(): void {
+    if (this.cfg.asr.mic.mode === 'always' || (!this.talking && !this.listenOpen)) return;
+    if (this.talking) {
+      this.talking = false;
+      this.voiceFrame({ type: 'gate', open: false });
+      this.releaseMicSoon();
+    }
+    this.segmenter.flush();
+    this.queue.length = 0;
+    this.cancels++;
+    this.packer.take();
+    this.committing = false;
+    this.partial = '';
+    this.wasSpeaking = false;
+    if (this.listenOpen) {
+      this.listenOpen = false;
+      this.server.sendPet({ t: 'listen', phase: 'none' });
+    }
+    this.log?.info('倾听气泡里点了取消,这次收音已丢弃');
+  }
+
+  /**
+   * The pet's microphone button, held down: what was heard so far goes out now. The sentence
+   * in progress is cut, and delivery waits only for transcription, not for the closing pause.
+   * A switched-on talk key (toggle) is switched off: that sentence is finished.
+   */
+  private commitSpeech(): void {
+    if (!this.cfg.asr.enabled || !this.micWanted()) return;
+    this.committing = true;
+    if (this.cfg.asr.mic.mode === 'toggle' && this.talking) this.setTalking(false);
+    else {
+      const tail = this.segmenter.flush();
+      if (tail) this.enqueue(tail);
+      this.wasSpeaking = false;
+    }
+    this.schedulePack();
+  }
+
+  private enqueue(u: Utterance): void {
+    this.counts.utterances++;
+    this.queue.push(u);
+    this.server.sendPet({ t: 'listen', phase: 'transcribing' });
+    void this.drain();
+  }
+
+  private onAudio(frame: Int16Array): void {
+    if (!this.cfg.asr.enabled || !this.micWanted()) return;
+    const open = this.gateOpen();
+    if (open) for (const u of this.segmenter.push(frame)) this.enqueue(u);
+    this.level = open ? this.segmenter.level : rmsDb(frame);
+    const speaking = open && this.segmenter.active;
+    if (speaking && !this.wasSpeaking) this.server.sendPet({ t: 'listen', phase: 'start' });
+    this.wasSpeaking = speaking;
+    const now = Date.now();
+    if (now - this.lastLevelAt >= 100) {
+      this.lastLevelAt = now;
+      this.voiceFrame({ type: 'level', level: this.level, speaking, open });
+    }
+    if (open) this.schedulePack();
+  }
+
+  private async drain(): Promise<void> {
+    if (this.transcribing) return;
+    this.transcribing = true;
+    try {
+      while (this.queue.length) {
+        const u = this.queue.shift()!;
+        const cancels = this.cancels;
+        const recognizer = this.recognizer();
+        const res = u.result
+          ? await u.result
+          : recognizer
+            ? await recognizer.transcribe(u.pcm)
+            : { text: '', ms: 0, error: this.ui.voice.notRunning };
+        if (cancels !== this.cancels) continue;
+        let text = res.text;
+        if (this.simplifies) text = toSimplified(text);
+        if (res.error || looksHallucinated(text)) {
+          this.counts.dropped++;
+          this.remember({ text: res.error ? this.ui.voice.failedLine(res.error) : text, at: Date.now(), ms: res.ms, dropped: true });
+          this.voiceFrame({ type: 'dropped', text: res.error ?? text, ms: res.ms });
+          // the page was showing this sentence as it was heard: take it back
+          if (u.result) this.showHeard();
+          continue;
+        }
+        this.packer.add(text);
+        this.remember({ text, at: Date.now(), ms: res.ms });
+        this.voiceFrame({ type: 'text', text, ms: res.ms });
+        this.pendingText(text);
+        this.showHeard();
+      }
+    } finally {
+      this.transcribing = false;
+    }
+    this.schedulePack();
+  }
+
+  private partial = '';
+  private pendingText(add: string): string {
+    this.partial = joinSpeech([this.partial, add]);
+    return this.partial;
+  }
+
+  /* ---------- hearing as it is spoken ---------- */
+
+  /** The sentence the recognizer is hearing now, and what it has made of it so far. */
+  private sentence: SystemSentence | null = null;
+  private interim = '';
+
+  /** The segmenter hands each sentence's audio over as it arrives when the engine can take it. */
+  private readonly sink: SegmentSink = {
+    begin: (frames) => {
+      this.sentence = null;
+      this.interim = '';
+      const recognizer = this.recognizer();
+      if (!recognizer) return;
+      const s: SystemSentence | null = recognizer.sentence((text) => {
+        if (this.sentence !== s) return;
+        this.interim = this.simplifies ? toSimplified(text) : text;
+        this.showHeard();
+      });
+      this.sentence = s;
+      if (s) for (const f of frames) s.write(f);
+    },
+    frame: (f) => this.sentence?.write(f),
+    end: (kept) => {
+      const s = this.sentence;
+      this.sentence = null;
+      if (!s) return undefined;
+      const result = s.end();
+      if (!kept && this.interim) { this.interim = ''; this.showHeard(); }
+      else this.interim = '';
+      return kept ? result : undefined;
+    },
+  };
+
+  /** The listening bubble: sentences already transcribed, then the one being heard, greyed. */
+  private showHeard(): void {
+    this.server.sendPet({ t: 'listen', phase: 'partial', text: this.partial, interim: this.interim });
+  }
+
+  /** Delivers the packed text once nothing upstream is still open. */
+  private schedulePack(): void {
+    const upstream = this.transcribing || this.queue.length > 0;
+    // a commit does not wait for the closing pause, nor for speech begun after it
+    const hold = upstream || (!this.committing && (this.segmenter.active || this.segmenter.settleRemainingMs > 0));
+    const text = this.committing && !upstream ? this.packer.take() : this.packer.due(hold);
+    if (this.committing && !upstream && !text) {
+      // nothing was heard: the committed episode closes empty, unless the talk key still holds it open
+      this.committing = false;
+      if (this.listenOpen && !this.talking && !this.segmenter.active) {
+        this.listenOpen = false;
+        this.partial = '';
+        this.server.sendPet({ t: 'listen', phase: 'none' });
+      }
+    }
+    if (text) {
+      this.committing = false;
+      this.partial = '';
+      this.listenOpen = false;
+      this.counts.delivered++;
+      this.server.sendPet({ t: 'listen', phase: 'heard', text });
+      void this.push('desktop-pet.speech', 'desktop-pet.voice', this.t.heard(this.userName, text), 'flush', { meta: { text } });
+      return;
+    }
+    if (this.segmenter.active || this.transcribing || this.queue.length > 0) this.listenOpen = true;
+    else if (!hold && !this.packer.pending && this.listenOpen && !this.talking) {
+      // the episode ended with nothing worth delivering; an open talk key keeps it going
+      this.listenOpen = false;
+      this.partial = '';
+      this.server.sendPet({ t: 'listen', phase: 'none' });
+    }
+    if (this.packer.pending && !this.packTimer) {
+      this.packTimer = setTimeout(() => { this.packTimer = null; this.schedulePack(); }, Math.max(50, this.segmenter.settleRemainingMs || 100));
+    }
+  }
+
+  /** A listening episode is open on the page (bubble shown) and has not been closed yet. */
+  private listenOpen = false;
+
+  private remember(line: HeardLine): void {
+    this.heard.push(line);
+    if (this.heard.length > 50) this.heard.shift();
+  }
+
+  private voiceFrame(frame: Record<string, unknown>): void {
+    const text = JSON.stringify(frame);
+    for (const s of this.voiceSockets) if (s.open) s.send(text);
+  }
+
+  /* ---------- tools ---------- */
+
+  tools(): ToolDef[] {
+    const handlers: Record<string, ToolDef['handler']> = {
+      pet_say: (args) => this.say(args),
+      pet_ask: (args) => this.askUser(args),
+      pet_move_to: (args, ctx) => this.moveTo(args, ctx),
+      pet_act: (args) => this.act(args),
+      pet_set: (args) => this.setSettings(args),
+      pet_quiet: (args) => this.setQuiet(args),
+      pet_cua_open_settings: async () => this.openCuaSettings(),
+    };
+    const own = petToolDecls(this.appLanguage).map((decl) => ({ ...decl, handler: handlers[decl.name], ...(decl.name === 'pet_move_to' ? { interruptible: true } : {}) }));
+    if (this.cuaOn) return [...own, ...this.cua.tools()];
+    return this.cuaCanOpen ? [...own, ...CUA_OFF_TOOL_DECLS.map((decl) => ({ ...decl, handler: handlers[decl.name] }))] : own;
+  }
+
+  private notConnected(tool: string): ToolOutcome {
+    const w = this.windowHost?.state();
+    const detail = w && w.phase !== 'running' && w.detail ? w.detail : null;
+    return { text: this.t.notConnected(tool, detail, this.userName), failed: true };
+  }
+
+  /**
+   * Voice-sync-safe visual beat splitter: breaks cramped multi-sentence desktop bubbles
+   * (>= 24 chars, >= 2 sentences, no inline `<anchors>`, no code/URL/list) into up to 3
+   * crisp short bubbles while preserving exact UTF-16 `scriptStart/scriptEnd` offsets
+   * in the marker-stripped script coordinate space so `voiceSync.v1` stays 100% locked.
+   */
+  private splitCrampedBeatsWithSpans(
+    beats: Beat[],
+    spans: BeatSpan[],
+  ): { beats: Beat[]; spans: BeatSpan[] } {
+    const outBeats: Beat[] = [];
+    const outSpans: BeatSpan[] = [];
+    const hardTechnicalRe = /```|https?:\/\//;
+    const listMarkerRe = /(?:^|\n)\s*(?:\d+[.、)]|[-•*])\s+/;
+    const punctuationOnlyRe = /^[\s，。！？；：、…—·,.!?;:]+$/u;
+
+    for (let i = 0; i < beats.length; i += 1) {
+      const beat = beats[i]!;
+      const span = spans[i] ?? { scriptStart: 0, scriptEnd: beat.text.length };
+      const txt = beat.text;
+      const hasNewline = /\r?\n/.test(txt);
+      if (beat.anchors.length > 0 || (!hasNewline && txt.length < 24) || hardTechnicalRe.test(txt)) {
+        outBeats.push(beat);
+        outSpans.push(span);
+        continue;
+      }
+
+      if (listMarkerRe.test(txt)) {
+        const paraBreakRe = /\r?\n[ \t]*\r?\n+/g;
+        if (txt.length >= 80 && paraBreakRe.test(txt)) {
+          paraBreakRe.lastIndex = 0;
+          const paraRanges: Array<{ start: number; end: number }> = [];
+          let cursor = 0;
+          let m: RegExpExecArray | null;
+          while ((m = paraBreakRe.exec(txt)) !== null) {
+            let s = cursor;
+            let e = m.index;
+            while (s < e && /\s/.test(txt[s]!)) s += 1;
+            while (e > s && /\s/.test(txt[e - 1]!)) e -= 1;
+            if (e > s) paraRanges.push({ start: s, end: e });
+            cursor = m.index + m[0].length;
+          }
+          if (cursor < txt.length) {
+            let s = cursor;
+            let e = txt.length;
+            while (s < e && /\s/.test(txt[s]!)) s += 1;
+            while (e > s && /\s/.test(txt[e - 1]!)) e -= 1;
+            if (e > s) paraRanges.push({ start: s, end: e });
+          }
+          if (paraRanges.length > 1) {
+            const maxListBubbles = 4;
+            const capped = paraRanges.length <= maxListBubbles
+              ? paraRanges
+              : [
+                  ...paraRanges.slice(0, maxListBubbles - 1),
+                  { start: paraRanges[maxListBubbles - 1]!.start, end: paraRanges[paraRanges.length - 1]!.end },
+                ];
+            capped.forEach((range, idx) => {
+              outBeats.push({
+                actions: idx === 0 ? [...beat.actions] : [],
+                text: txt.slice(range.start, range.end),
+                anchors: [],
+              });
+              outSpans.push({
+                scriptStart: span.scriptStart + range.start,
+                scriptEnd: span.scriptStart + range.end,
+              });
+            });
+            continue;
+          }
+        }
+        outBeats.push(beat);
+        outSpans.push(span);
+        continue;
+      }
+
+      // Find exact substring slices ending at sentence terminators or explicit newlines
+      const rawRanges: Array<{ start: number; end: number }> = [];
+      const boundaryRe = /(?:[。！？!?]+|\n+)/g;
+      let cursor = 0;
+      let match: RegExpExecArray | null;
+      while ((match = boundaryRe.exec(txt)) !== null) {
+        const end = match.index + match[0].length;
+        if (end > cursor) {
+          rawRanges.push({ start: cursor, end });
+          cursor = end;
+        }
+      }
+      if (cursor < txt.length) {
+        rawRanges.push({ start: cursor, end: txt.length });
+      }
+
+      // Trim whitespace inside exact UTF-16 offsets and fold tiny scraps (< 4 chars on same line / punctuation)
+      const trimmedRanges: Array<{ start: number; end: number }> = [];
+      for (const r of rawRanges) {
+        let s = r.start;
+        let e = r.end;
+        while (s < e && /\s/.test(txt[s]!)) s += 1;
+        while (e > s && /\s/.test(txt[e - 1]!)) e -= 1;
+        if (s >= e) continue;
+        const slice = txt.slice(s, e);
+        const prev = trimmedRanges[trimmedRanges.length - 1];
+        const crossedNewline = prev ? /\r?\n/.test(txt.slice(prev.end, s)) : false;
+        if (prev && (punctuationOnlyRe.test(slice) || (!crossedNewline && slice.length < 4))) {
+          prev.end = e;
+        } else {
+          trimmedRanges.push({ start: s, end: e });
+        }
+      }
+
+      if (trimmedRanges.length <= 1) {
+        outBeats.push(beat);
+        outSpans.push(span);
+        continue;
+      }
+
+      // Allow up to 6 visual bubbles for long multi-sentence beats (> 75 chars) or explicit newline-separated lines, keeping <= 3 for single-line short beats
+      const maxVisualBubbles = (txt.length > 75 || hasNewline) ? 6 : 3;
+      const capped = trimmedRanges.length <= maxVisualBubbles
+        ? trimmedRanges
+        : [
+            ...trimmedRanges.slice(0, maxVisualBubbles - 1),
+            { start: trimmedRanges[maxVisualBubbles - 1]!.start, end: trimmedRanges[trimmedRanges.length - 1]!.end },
+          ];
+
+      capped.forEach((range, idx) => {
+        outBeats.push({
+          actions: idx === 0 ? [...beat.actions] : [],
+          text: txt.slice(range.start, range.end),
+          anchors: [],
+        });
+        outSpans.push({
+          scriptStart: span.scriptStart + range.start,
+          scriptEnd: span.scriptStart + range.end,
+        });
+      });
+    }
+    return { beats: outBeats, spans: outSpans };
+  }
+
+  /**
+   * Plan 1 Stage-2 local style rewrite + voice-sync-safe visual short-beat splitting:
+   * - When desktop voice/streamvoice is active: skips local LLM rewrite (0 latency, spoken text
+   *   100% unchanged) and only applies exact-offset visual beat splitting on cramped multi-sentence beats.
+   * - When voice is muted/off: runs local Style-Rewriter first, preserving `【actions】` and
+   *   skipping inline `<anchors>`, then tidies any remaining cramped beats.
+   */
+  private async maybeRewriteBeats(
+    beats: Beat[],
+    spans: BeatSpan[],
+  ): Promise<{ beats: Beat[]; spans: BeatSpan[] }> {
+    if (beats.length === 0) return { beats, spans };
+    const rewriter = this.opts.styleRewriter;
+    if (!rewriter) {
+      return this.splitCrampedBeatsWithSpans(beats, spans);
+    }
+    const sanitize = (text: string): string => (rewriter.sanitizeBanned ? rewriter.sanitizeBanned(text) : text);
+    if (rewriter.isVoiceActive()) {
+      let sanitizedChanged = false;
+      const sanitizedBeats: Beat[] = [];
+      for (const beat of beats) {
+        if (!beat.text.trim()) {
+          sanitizedBeats.push(beat);
+          continue;
+        }
+        const cleaned = sanitize(beat.text);
+        if (cleaned !== beat.text) {
+          sanitizedChanged = true;
+          sanitizedBeats.push(...remapBeatsWithAnchors([beat], cleaned).beats);
+        } else {
+          sanitizedBeats.push(beat);
+        }
+      }
+      if (!sanitizedChanged) return this.splitCrampedBeatsWithSpans(beats, spans);
+      const rebuiltSpans: BeatSpan[] = [];
+      let offset = 0;
+      for (const b of sanitizedBeats) {
+        const start = offset;
+        offset += b.text.length;
+        rebuiltSpans.push({ scriptStart: start, scriptEnd: offset });
+      }
+      return this.splitCrampedBeatsWithSpans(sanitizedBeats, rebuiltSpans);
+    }
+    let changed = false;
+    const nextBeats: Beat[] = [];
+    for (const beat of beats) {
+      if (!beat.text.trim()) {
+        nextBeats.push(beat);
+        continue;
+      }
+      let rewritten: string | null = null;
+      try {
+        rewritten = await rewriter.rewriteText(beat.text, {
+          ...(this.lastUserInputText ? { lastUserText: this.lastUserInputText } : {}),
+        });
+      } catch {
+        rewritten = null;
+      }
+      const candidate = rewritten && rewritten.trim() ? sanitize(rewritten.trim()) : sanitize(beat.text);
+      if (!candidate || candidate === beat.text.trim()) {
+        nextBeats.push(beat);
+        continue;
+      }
+      changed = true;
+      nextBeats.push(...remapBeatsWithAnchors([beat], candidate).beats);
+    }
+    if (!changed) return this.splitCrampedBeatsWithSpans(beats, spans);
+    const nextSpans: BeatSpan[] = [];
+    let offset = 0;
+    for (const beat of nextBeats) {
+      const start = offset;
+      offset += beat.text.length;
+      nextSpans.push({ scriptStart: start, scriptEnd: offset });
+    }
+    return { beats: nextBeats, spans: nextSpans };
+  }
+
+  private async consumeVoiceSyncRewrite(
+    origBeats: readonly Beat[],
+    generationId: string | null,
+    outputIndex: number | null,
+  ): Promise<{ beats: Beat[]; spans: BeatSpan[] } | null> {
+    if (!generationId || outputIndex === null) return null;
+    const bridge = this.voiceSyncBridge();
+    const streamKey = `${generationId}:${outputIndex}`;
+    const stream = bridge?.rewrittenStreams?.get(streamKey);
+    if (!stream) return null;
+    try {
+      let chunks: string[] | null;
+      if (stream.finished && stream.chunks.every((c) => c.resolvedText !== undefined)) {
+        chunks = [...stream.chunks].sort((a, b) => a.chunkIndex - b.chunkIndex).map((c) => c.resolvedText!);
+      } else {
+        chunks = await Promise.race([
+          stream.waitAll(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_500)),
+        ]);
+        if (chunks === null) {
+          stream.freezePending?.('bubble-wait-timeout');
+        }
+      }
+      bridge?.rewrittenStreams?.delete(streamKey);
+      if (!chunks || chunks.length === 0) return null;
+      const joined = chunks.map((c) => c.trim()).filter(Boolean).join('\n');
+      if (!joined) return null;
+      return remapBeatsWithAnchors(origBeats, joined);
+    } catch {
+      bridge?.rewrittenStreams?.delete(streamKey);
+      return null;
+    }
+  }
+
+  private async say(args: Record<string, unknown>): Promise<ToolOutcome> {
+    const script = typeof args.script === 'string' ? args.script : '';
+    const shown = this.shownImages(args.images);
+    if (!shown.ok) return { text: shown.reason, failed: true };
+    const parsed = parseScriptWithSpans(script, this.vocab());
+    const callMeta = this.pendingSayCalls.shift();
+    const generationId = callMeta?.generationId || this.activeResponseId || this.voiceSyncBridge()?.activeGenerationId || null;
+    const outputIndex = callMeta ? callMeta.outputIndex : (generationId ? 0 : null);
+    const fromVoiceSync = await this.consumeVoiceSyncRewrite(parsed.beats, generationId, outputIndex);
+    const { beats: rawBeats, spans } = fromVoiceSync ?? await this.maybeRewriteBeats(parsed.beats, parsed.spans);
+    const beats = attachFallbackExpressions(rawBeats, this.vocab());
+    const { dropped } = parsed;
+    const spoken = beats.some((b) => b.text || b.actions.length || b.anchors.length);
+    if (!spoken && shown.blobs.length === 0) return { text: this.t.sayEmpty, failed: true };
+    const utteranceId = nextId('s');
+    const previewKey = generationId && outputIndex !== null ? `${generationId}:${outputIndex}` : undefined;
+    const bindings = this.buildBindings(utteranceId, spans, generationId, outputIndex, this.sayEpoch);
+    if (spoken && !this.server.sendPet({
+      t: 'say',
+      id: utteranceId,
+      epoch: this.sayEpoch,
+      ...(previewKey ? { previewKey } : {}),
+      ...(generationId ? { generationId } : {}),
+      ...(outputIndex !== null ? { outputIndex } : {}),
+      beats,
+      bindings,
+    })) {
+      const receipt: ToolOutcome = { text: this.t.notConnected('pet_say', null, this.userName), failed: true };
+      this.admittedSayReceipts.set(receipt, receipt.text);
+      return receipt;
+    }
+    if (spoken) {
+      for (const beat of beats) if (beat.text.trim()) this.spokenThisTurn.add(beat.text.trim());
+      for (const origBeat of parsed.beats) if (origBeat.text.trim()) this.spokenThisTurn.add(origBeat.text.trim());
+    }
+    void this.closeActivity();
+    void this.record({ kind: 'say', beats: beats.map((b) => ({ text: b.text, ...moodOf(b.actions, this.vocab()) })) }, beats.map((b) => b.text).join(''), shown.blobs);
+    if (!spoken) return { text: this.t.imagesShown(shown.blobs.length, this.chat.size > 0) };
+    const now = Date.now();
+    const syllableOn = this.opts.syllableSoundEnabled ? this.opts.syllableSoundEnabled() : true;
+    const selfSec = estimateSeconds(beats, this.cfg.window.bubbleSpeed, (syllableOn && this.cfg.speech.enabled) ? speechTextSteps : undefined);
+    const waitSec = Math.max(0, (this.busyUntil - now) / 1000);
+    this.busyUntil = Math.max(now, this.busyUntil) + selfSec * 1000;
+    const replaced = this.ask?.question ?? null;
+    if (this.ask) this.setAsk(null);
+    // The test channel has no trusted Assembly-side World tool-text policy yet; its receipt would
+    // otherwise enter the next round as unknown-derived tool text. Suppress only this test channel
+    // receipt; the speech itself and all source verification remain unchanged.
+    if (process.env.CORTICO_TEST_CHANNEL === '1') return { text: '' };
+    const receipt: ToolOutcome = { text: this.t.sayReceipt({ waitSec, selfSec, chatOpen: this.chat.size > 0, replaced, dropped, images: shown.blobs.length }) };
+    this.admittedSayReceipts.set(receipt, receipt.text);
+    return receipt;
+  }
+
+  /**
+   * The images of a `pet_say`: each handle is read through the host and attached again as bytes,
+   * so the stored line keeps the picture it showed after a Memory file changes.
+   */
+  private shownImages(raw: unknown): { ok: true; blobs: BlobInput[] } | { ok: false; reason: string } {
+    if (raw === undefined) return { ok: true, blobs: [] };
+    if (!Array.isArray(raw) || raw.some((h) => typeof h !== 'string')) return { ok: false, reason: this.t.imagesNotHandles };
+    if (raw.length > IMAGES_MAX) return { ok: false, reason: this.t.tooManyImages(IMAGES_MAX) };
+    const blobs: BlobInput[] = [];
+    for (const [i, handle] of (raw as string[]).entries()) {
+      const got = this.host?.blob(handle);
+      if (!got) return { ok: false, reason: this.t.imageMissing(handle) };
+      if (!got.mime.startsWith('image/')) return { ok: false, reason: this.t.imageNotImage(handle, got.mime) };
+      blobs.push({ bytes: got.bytes, mime: got.mime, fallbackText: this.t.shownImage(i + 1, raw.length) });
+    }
+    return { ok: true, blobs };
+  }
+
+  private async askUser(args: Record<string, unknown>): Promise<ToolOutcome> {
+    const rawQuestion = typeof args.question === 'string' ? args.question.trim() : '';
+    const parsedQ = rawQuestion ? parseScriptWithSpans(rawQuestion, this.vocab()) : null;
+    const cleanedQuestion = parsedQ ? parsedQ.beats.map((b) => b.text.trim()).filter(Boolean).join(' ').trim() : '';
+    const question = cleanedQuestion || rawQuestion;
+    const raw = Array.isArray(args.options) ? args.options : [];
+    const optionMax = capFor(ASK_OPTION_MAX, this.appLanguage);
+    const options = raw.filter((o): o is string => typeof o === 'string' && o.trim() !== '').map((o) => cutChars(o.trim(), optionMax)).slice(0, 3);
+    const allowOwn = args.allowOwnAnswer !== false;
+    if (!rawQuestion) return { text: this.t.askEmpty, failed: true };
+    if (options.length === 0 && !allowOwn) return { text: this.t.askNoWay, failed: true };
+    const callMeta = this.pendingAskCalls.shift();
+    const generationId = callMeta?.generationId || this.activeResponseId || this.voiceSyncBridge()?.activeGenerationId || null;
+    const outputIndex = callMeta ? callMeta.outputIndex : (generationId ? 0 : null);
+    const id = nextId('a');
+    const binding = this.buildBindings(id, [{ scriptStart: 0, scriptEnd: question.length }], generationId, outputIndex, this.sayEpoch)[0];
+    if (!this.server.sendPet({
+      t: 'ask',
+      id,
+      epoch: this.sayEpoch,
+      ...(generationId ? { generationId } : {}),
+      ...(outputIndex !== null ? { outputIndex } : {}),
+      ...(binding ? { binding } : {}),
+      question,
+      options,
+      own: allowOwn,
+    })) return this.notConnected('pet_ask');
+    this.setAsk({ id, question, options, allowOwn });
+    this.spokenThisTurn.add(question.trim());
+    void this.closeActivity();
+    void this.record({ kind: 'ask', askId: id, question, options, own: allowOwn }, question);
+    const receipt: ToolOutcome = { text: '[pet_ask] Question displayed; the answer arrives as an event.' };
+    this.admittedAskReceipts.add(receipt);
+    return receipt;
+  }
+
+  /**
+   * Interruptible: an interrupt stops the walk or the move where the pet stands, and the receipt says where.
+   * A default target is walked to by the page; a target of the figure's own goes to its body as the call gave it
+   * once its params check out against the pack's declaration (moves.ts). The body reports either way.
+   */
+  private async moveTo(args: Record<string, unknown>, ctx?: ToolCallContext): Promise<ToolOutcome> {
+    const { language, t } = this;
+    const pack = this.currentPack();
+    const order = readMove(args, this.moves());
+    if (order.kind === 'noTarget') return { text: t.moveNoTarget, failed: true };
+    if (order.kind === 'badTarget') return { text: t.moveBadTarget(order.got, this.moves().map((m) => m.id)), failed: true };
+    if (order.kind === 'badParams') return { text: t.moveBadParams(order.target?.id ?? null, order.target?.params.map((p) => `${p.id} ${p.min}–${p.max}`) ?? [], order.got), failed: true };
+    if (order.kind === 'walk' && pack?.manifest.can.walk === false) return { text: t.walkCannot(modelName(pack.manifest.name, pack.id, language)), failed: true };
+    const walkId = nextId('w');
+    const sent = order.kind === 'walk' ? this.server.sendPet({ t: 'walk', id: walkId, to: order.to, run: order.run })
+      : this.server.sendPet({ t: 'move', id: walkId, move: { to: order.to, run: order.run, params: order.params } });
+    if (!sent) return this.notConnected('pet_move_to');
+    const target = order.kind === 'move' ? modelName(order.target.name, order.target.id, language) : undefined;
+    const text = await new Promise<string>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.walks.has(walkId)) return;
+        walk.stopping = true;
+        this.server.sendPet({ t: 'walk-stop', id: walkId });
+      };
+      const done = (s: string): void => {
+        ctx?.signal?.removeEventListener('abort', onAbort);
+        resolve(s);
+      };
+      const timer = setTimeout(() => {
+        this.walks.delete(walkId);
+        done(target === undefined ? t.walkTimeout(WALK_TIMEOUT_MS / 1000) : t.moveTimeout(target, WALK_TIMEOUT_MS / 1000));
+      }, WALK_TIMEOUT_MS);
+      const walk: PendingWalk = { resolve: done, timer, ...(target === undefined ? {} : { target }) };
+      this.walks.set(walkId, walk);
+      ctx?.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    return { text };
+  }
+
+  private async setSettings(args: Record<string, unknown>): Promise<ToolOutcome> {
+    const t = this.t;
+    if (selfAdjustMode(this.cfg.selfAdjust) === 'off') return { text: t.selfAdjustOff('pet_set', this.userName), failed: true };
+    const packs = this.packs();
+    const { changes, errors } = planSettings(args, { ...this.cfg, user: this.userName }, packs, this.language, capFor(USER_MAX, this.appLanguage), this.appLanguage);
+    if (errors.length) return { text: t.setErrors(errors), failed: true };
+    if (!changes.length) return { text: t.setNothing };
+    const lines: string[] = [];
+    const apply = (list: SettingChange[]) => {
+      for (const c of list) this.opts.persist(c.patch);
+      const skin = this.cfg.skin;
+      if (list.some((c) => c.key === 'figure' || c.key === 'scheme')) this.botLook = (skin.figure ?? COO) === COO ? COO : `${skin.figure}:${skin.scheme ?? ''}`;
+      this.syncPrefs();
+      this.opts.onBotChange?.();
+    };
+    const says = (list: SettingChange[]) => list.map((c) => c.say);
+    const mine = changes.filter((c) => c.tier === 'self');
+    if (mine.length) { apply(mine); lines.push(t.setDone(says(mine))); }
+    const asked = changes.filter((c) => c.tier === 'ask');
+    if (asked.length) {
+      const c = this.ui.consent;
+      const answer = await this.confirm(c.question(asked.map((x) => x.show)), c.choices);
+      if (answer === 'always') {
+        // these items stop being asked: the rest stay as they were, under `custom`; told to the app with the changes as the bot's own
+        const keys = [...new Set(asked.map((x) => x.key))];
+        this.opts.persist({ selfAdjust: 'custom', selfAdjustCustom: { ...directSettings(this.cfg), ...Object.fromEntries(keys.map((k) => [k, true])) } });
+        apply(asked);
+        lines.push(t.setAlways(this.userName, says(asked), keys.map((k) => t.settingNames[k])));
+      } else if (answer === 'yes') { apply(asked); lines.push(t.setAgreed(this.userName, says(asked))); }
+      else lines.push(t.setNotChanged(answer === 'unavailable' || answer === 'timeout' ? answer : 'no', this.userName, says(asked)));
+    }
+    if (mine.some((c) => c.key === 'figure' || c.key === 'scheme')) {
+      lines.push(t.lookNow(this.bodyText(this.currentPack())));
+      const note = this.vocabNote();
+      if (note) lines.push(note);
+    }
+    return { text: lines.join('\n') };
+  }
+
+  private async setQuiet(args: Record<string, unknown>): Promise<ToolOutcome> {
+    const t = this.t;
+    const minutes = args.minutes;
+    if (typeof minutes !== 'number' || !(minutes >= 0) || minutes > QUIET_MAX_MIN) return { text: t.quietBad(QUIET_MAX_MIN), failed: true };
+    if (minutes === 0) {
+      if (!this.quiet) return { text: t.quietNone };
+      this.endQuiet();
+      return { text: t.quietEnded };
+    }
+    if (selfAdjustMode(this.cfg.selfAdjust) === 'off') return { text: t.selfAdjustOff('pet_quiet', this.userName), failed: true };
+    const sound = args.sound === true;
+    const roam = args.roam === 'calm' ? 'calm' : 'off';
+    const base = this.quiet?.base ?? { sound: this.cfg.sound, roam: this.cfg.roam };
+    if (this.quiet) clearTimeout(this.quiet.timer);
+    const until = Date.now() + minutes * 60_000;
+    this.quiet = { sound, roam, until, base, timer: setTimeout(() => this.endQuiet(), minutes * 60_000) };
+    this.syncPrefs();
+    return { text: t.quietUntil(shortTime(this.opts.timezone, new Date(until)), sound, roam) };
+  }
+
+  private endQuiet(): void {
+    if (!this.quiet) return;
+    clearTimeout(this.quiet.timer);
+    this.quiet = null;
+    this.syncPrefs();
+  }
+
+  private async act(args: Record<string, unknown>): Promise<ToolOutcome> {
+    const list = Array.isArray(args.actions) ? args.actions : typeof args.actions === 'string' ? [args.actions] : [];
+    const vocab = this.vocab();
+    const { actions, dropped } = parseActions(list, vocab);
+    if (!actions.length) return { text: this.t.actNone(dropped), failed: true };
+    if (!this.server.sendPet({ t: 'act', id: nextId('c'), actions })) return this.notConnected('pet_act');
+    const lasting = actions.filter((a) => vocab.find((v) => v.id === a)?.lasting);
+    const receipt: ToolOutcome = { text: this.t.actReceipt(actions, lasting, dropped) };
+    this.admittedActReceipts.set(receipt, receipt.text);
+    return receipt;
+  }
+
+  /* ---------- prompt ---------- */
+
+  async envPromptVars(): Promise<WorldEnvPromptVars> {
+    const { language, t } = this;
+    const user = this.userName;
+    const reply = this.opts.replyLanguage?.() ?? null;
+    const packs = this.packs();
+    const pack = this.currentPack(packs);
+    const isVerifiedPack = (entry: FigurePack): boolean =>
+      !entry.builtin || PACK_PROMPT_DIGESTS.has(entry.manifestDigest ?? '');
+    const verifiedPack = pack === null || isVerifiedPack(pack);
+    const cuaDormant = this.opts.cuaEnabled ? !this.opts.cuaEnabled() : false;
+    const cua = this.cuaOn
+      ? promptValue(await this.cua.envPrompt(), true)
+      : promptValue(!cuaDormant && this.cua.unsupported() === null ? t.cuaOff(user, this.cuaCanOpen) : '', true);
+    return {
+      'pet.cua': cua,
+      'pet.user': promptValue(user, true),
+      'pet.vocab': promptValue(vocabTable(this.vocab(pack), language), verifiedPack),
+      'pet.moves': promptValue(moveTable(pack?.manifest.moves ?? [], language), verifiedPack),
+      'pet.voice': promptValue(this.cfg.asr.enabled ? t.on : t.off, true),
+      'pet.body': promptValue(this.bodyText(pack), verifiedPack),
+      'pet.dress': promptValue(dressTable(packs, language), packs.every(isVerifiedPack)),
+      'pet.self': promptValue(this.selfText(), true),
+      'pet.chat': promptValue(this.opts.controls?.openChat ? t.chatPage(user) : '', true),
+      'pet.reply': promptValue([reply ? t.reply(user, reply) : '', this.opts.stylePromptHint?.()?.trim() ?? ''].filter(Boolean).join('\n'), true),
+      ...(this.opts.getSkillPlaybooksHint?.()?.trim() ? { 'pet.playbooks': promptValue(this.opts.getSkillPlaybooksHint()!.trim(), true) } : {}),
+    };
+  }
+
+  /** `{{pet.self}}`: which `pet_set` items change at once and which are asked first, or that none can change. */
+  private selfText(): string {
+    const t = this.t;
+    if (selfAdjustMode(this.cfg.selfAdjust) === 'off') return t.selfNone(this.userName);
+    const direct = directSettings(this.cfg);
+    return t.selfTiers(this.userName, SELF_KEYS.filter((k) => direct[k]).map((k) => t.settingNames[k]), SELF_KEYS.filter((k) => !direct[k]).map((k) => t.settingNames[k]));
+  }
+
+  /** The environment prompt template of the model-text language. */
+  private envPromptFile(): string {
+    const file = ENV_PROMPT_FILES[this.language];
+    return existsSync(file) ? file : ENV_PROMPT_FILES.zh;
+  }
+
+  /* ---------- WebUI ---------- */
+
+  webUi(language: Language = 'zh'): WorldWebUiDecl {
+    const w = this.windowHost?.state();
+    const v = this.backendState();
+    const c = petText(language).console;
+    const lamps: WorldLamp[] = [
+      {
+        label: c.window,
+        state: this.server.petConnected ? 'online' : w?.phase === 'running' ? 'loading' : w?.phase === 'missing' || w?.phase === 'error' ? 'error' : 'offline',
+        hint: this.server.petConnected ? c.connected : w?.detail ?? c.notOpen,
+      },
+      {
+        label: c.voice,
+        state: !this.cfg.asr.enabled ? 'offline' : v?.phase === 'running' ? 'online' : v?.phase === 'starting' ? 'loading' : v?.phase === 'error' ? 'error' : 'offline',
+        hint: v?.detail ?? v?.phase ?? c.notStarted,
+      },
+      ...(this.cfg.cua.enabled ? [this.cua.lamp(language)] : []),
+    ];
+    return {
+      label: c.label,
+      lamps,
+      panels: desktopPetPanelDecls(language),
+      invoke: (panel, method, args) => this.invoke(panel, method, args),
+      stream: (panel, socket) => {
+        // `chat` has no panel: the embedding app draws its chat page from this stream
+        if (panel === 'chat') { this.chat.add(socket, (msg, s) => void this.onChat(msg, s, language)); return; }
+        if (panel !== 'voice') { socket.close('no stream'); return; }
+        this.voiceSockets.add(socket);
+        socket.onClose(() => this.voiceSockets.delete(socket));
+      },
+      links: this.server.port ? [{ label: c.viewInBrowser, href: this.petUrl }] : [],
+      config: desktopPetConfigGroups(language),
+      promptDocs: [{
+        key: `worlds.${DESKTOP_PET_ID}.envPrompt`,
+        ...c.envPrompt,
+        path: this.envPromptFile(),
+        sourceDigest: this.envPromptFile() === ENV_PROMPT_FILES.en ? ENV_PROMPT_DIGESTS.en : ENV_PROMPT_DIGESTS.zh,
+        role: 'envPrompt',
+        vars: ['pet.user', 'pet.vocab', 'pet.moves', 'pet.voice', 'pet.body', 'pet.dress', 'pet.self', 'pet.chat', 'pet.reply', 'pet.cua']
+          .map((name) => ({ name, description: c.vars[name] ?? name, ...(name === 'pet.vocab' || name === 'pet.moves' || name === 'pet.dress' || name === 'pet.cua' ? { multiline: true } : {}) })),
+      }],
+    };
+  }
+
+  private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    if (panel === 'pet') {
+      switch (method) {
+        case 'state': return this.petState();
+        case 'openWindow': this.openWindow(); return this.petState();
+        case 'closeWindow': await this.windowHost?.stop(); return this.petState();
+        // hides the window as the pet's menu does; it stays connected and comes back with openWindow
+        case 'hideWindow': this.server.sendPet({ t: 'hide' }); return this.petState();
+        case 'installElectron': void this.store.electron.install(); return this.petState();
+        // the Habits page's custom picks (/api/config writes no list or map): `custom` and its picks in one write, as the person's change
+        case 'setWakeKinds': {
+          const picked = Array.isArray(args[0]) ? args[0] as unknown[] : [];
+          this.opts.persist({ touch: { wakeOn: 'custom', wakeKinds: TOUCH_KINDS.filter((k) => picked.includes(k)) } });
+          return this.petState();
+        }
+        case 'setSelfAdjustCustom': {
+          const raw = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : {};
+          const custom = this.selfCustom();
+          for (const k of SELF_KEYS) if (typeof raw[k] === 'boolean') custom[k] = raw[k] as boolean;
+          this.opts.persist({ selfAdjust: 'custom', selfAdjustCustom: custom });
+          return this.petState();
+        }
+        // the typing key, as the talk key is set through setMic: on or off, and a key `parseHotkey` reads
+        case 'setTypeKey': {
+          const raw = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : {};
+          const typeKey: { enabled?: boolean; hotkey?: string } = {};
+          if (typeof raw.enabled === 'boolean') typeKey.enabled = raw.enabled;
+          if (typeof raw.hotkey === 'string' && parseHotkey(raw.hotkey)) typeKey.hotkey = raw.hotkey;
+          this.opts.persist({ typeKey });
+          await this.syncTypeKey();
+          return this.petState();
+        }
+        case 'guide': {
+          if (!this.opts.controls?.guide) throw new Error(this.ui.console.noGuide);
+          this.opts.controls.guide();
+          return this.petState();
+        }
+      }
+    }
+    if (panel === 'voice') {
+      switch (method) {
+        case 'state': return this.voiceState();
+        case 'install': void this.installVoice(); return this.voiceState();
+        case 'start': await this.startVoiceBackend(); return this.voiceState();
+        case 'stop': await this.stopVoiceBackend(); return this.voiceState();
+        case 'setEngine': {
+          const engine = args[0];
+          if (engine === 'funasr' || engine === 'whisper' || engine === 'system') this.opts.persist({ asr: { engine } });
+          if (this.cfg.asr.enabled) await this.startVoiceBackend();
+          return this.voiceState();
+        }
+        case 'setEnabled': this.savePrefs({ mic: args[0] === true }); return this.voiceState();
+        case 'setMic': {
+          this.savePrefs({ micSettings: args[0] });
+          await this.syncHotkey();
+          return this.voiceState();
+        }
+      }
+    }
+    throw new Error(this.ui.console.unknownMethod(`${panel}.${method}`));
+  }
+
+  /** Downloads the model of `modelEngine()`, chooses that engine, and starts it when voice input is on. */
+  async installVoice(): Promise<void> {
+    const engine = this.modelEngine();
+    const slot = this.store[engine];
+    if (slot.state().phase !== 'ready') await slot.install();
+    if (slot.state().phase !== 'ready') { this.syncPrefs(); return; }
+    // downloading the model is choosing it
+    if (this.engine() !== engine) this.opts.persist({ asr: { engine } });
+    if (this.cfg.asr.enabled) await this.startVoiceBackend();
+    else this.syncPrefs();
+  }
+
+  petState(): Record<string, unknown> {
+    return {
+      connected: this.server.petConnected,
+      /** The pet window is connected and shown (hidden from its menu or the tray, it stays connected). */
+      onDesktop: this.server.petInWindow && !this.petHidden,
+      url: this.server.port ? this.petUrl : null,
+      dressUrl: null,
+      /** The OBS overlay page while `window.exportOverlay` is on. */
+      overlayUrl: this.server.port && this.cfg.window.exportOverlay ? `${this.server.origin}/overlay` : null,
+      skin: this.cfg.skin,
+      /** What the person is called while `user` is empty, in the app language. */
+      defaultUser: this.ui.defaultUser,
+      window: this.windowHost?.state() ?? null,
+      electron: { ...this.store.electron.state(), supported: this.store.electron.supported },
+      screen: this.screen,
+      /** The Habits page's two rows, legacy values read as they now mean. */
+      wake: { wakeOn: this.cfg.touch.wakeOn, wakeKinds: this.cfg.touch.wakeKinds },
+      selfAdjust: { mode: selfAdjustMode(this.cfg.selfAdjust), custom: this.selfCustom() },
+      /** The Habits page's typing key: the setting, the keys named in the app language, and why it cannot be read. */
+      typeKey: { ...this.cfg.typeKey, keyLabel: comboLabel(this.cfg.typeKey.hotkey, process.platform, this.ui), problem: this.typeKeyProblem },
+      syncTrace: this.syncTrace.slice(-32),
+    };
+  }
+
+  /** `selfAdjustCustom` with every item, the default's for one missing. */
+  private selfCustom(): Record<SelfKey, boolean> {
+    return directSettings({ selfAdjust: 'custom', selfAdjustCustom: this.cfg.selfAdjustCustom });
+  }
+
+  voiceState(): Record<string, unknown> {
+    const modelEngine = this.modelEngine();
+    const model = this.store[modelEngine];
+    return {
+      enabled: this.cfg.asr.enabled,
+      engine: this.engine(),
+      engineSetting: this.cfg.asr.engine,
+      systemSupported: systemRecognizerSupported(),
+      server: this.backendState(),
+      model: { ...model.state(), bytes: model.bytes, engine: modelEngine },
+      mic: this.micState,
+      input: {
+        ...this.cfg.asr.mic,
+        hotkeyLabel: hotkeyLabel(this.cfg.asr.mic.hotkey, process.platform, this.ui),
+        /** The keys alone, and how many presses (the last one held): for a key cap that shows the taps. */
+        keyLabel: comboLabel(this.cfg.asr.mic.hotkey, process.platform, this.ui),
+        taps: splitTaps(this.cfg.asr.mic.hotkey).taps,
+        hint: this.talkHint(),
+        hotkeyProblem: this.hotkeyProblem,
+        open: this.gateOpen(),
+        devices: this.devices,
+      },
+      level: this.level,
+      thresholdDb: this.cfg.asr.segment.thresholdDb,
+      recent: this.heard.slice(-20),
+      counts: { ...this.counts },
+    };
+  }
+}
+
+/**
+ * Proportionally remaps `<action>` inline anchors and `【action】` beat headers onto rewritten
+ * text (including multi-line bubble splits) and rebuilds exact cumulative `BeatSpan[]` offsets.
+ * Falls back to bubble 0's `actions` whenever safe proportional alignment is impossible.
+ */
+const BUBBLE_TAIL_PUNCT_RE = /[。！？!?；;…，,、]$/;
+const BUBBLE_STACKED_PUNCT_RE = /([。！？!?；;…])[，,、]+/g;
+const SOFT_BUBBLE_MAX_CHARS = 72;
+const MAX_REMAP_BUBBLES = 6;
+
+/** Joins bubble fragments without creating stacked punctuation like `。，` or `！，`. */
+export function joinBubbleFragments(parts: readonly string[]): string {
+  let out = '';
+  for (const raw of parts) {
+    const piece = raw.trim();
+    if (!piece) continue;
+    if (!out) {
+      out = piece;
+    } else if (BUBBLE_TAIL_PUNCT_RE.test(out) || /^[，,、。！？!?；;…]/.test(piece)) {
+      out += piece;
+    } else {
+      out += `，${piece}`;
+    }
+  }
+  return out.replace(BUBBLE_STACKED_PUNCT_RE, '$1');
+}
+
+/** Soft-splits an overly long single paragraph (> SOFT_BUBBLE_MAX_CHARS) at sentence terminators, falling back to clauses. */
+function splitLongBubbleLine(line: string, maxChars = SOFT_BUBBLE_MAX_CHARS): string[] {
+  const cleaned = line.trim().replace(BUBBLE_STACKED_PUNCT_RE, '$1');
+  if (cleaned.length <= maxChars || /```|https?:\/\//.test(cleaned)) return cleaned ? [cleaned] : [];
+  const splitByRe = (text: string, re: RegExp): string[] => {
+    const out: string[] = [];
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const end = m.index + m[0].length;
+      const part = text.slice(cursor, end).trim();
+      if (part) out.push(part);
+      cursor = end;
+    }
+    if (cursor < text.length) {
+      const tail = text.slice(cursor).trim();
+      if (tail) out.push(tail);
+    }
+    return out;
+  };
+  const sentences = splitByRe(cleaned, /[。！？!?]+/g).flatMap((s) =>
+    s.length > maxChars ? splitByRe(s, /[，,；;]+/g) : [s],
+  );
+  if (sentences.length <= 1) return [cleaned];
+  const grouped: string[] = [];
+  let current = '';
+  for (const s of sentences) {
+    if (!current) {
+      current = s;
+    } else if (current.length + s.length <= maxChars) {
+      current = joinBubbleFragments([current, s]);
+    } else {
+      grouped.push(current);
+      current = s;
+    }
+  }
+  if (current) grouped.push(current);
+  return grouped;
+}
+
+export function remapBeatsWithAnchors(
+  origBeats: readonly Beat[],
+  rewrittenText: string,
+): { beats: Beat[]; spans: BeatSpan[] } {
+  const rawLines = String(rewrittenText ?? '')
+    .split(/\r?\n+/)
+    .map((l) => l.trim().replace(BUBBLE_STACKED_PUNCT_RE, '$1'))
+    .filter(Boolean);
+  const expandedLines = rawLines.flatMap((line) => splitLongBubbleLine(line));
+  const lines = expandedLines.length <= MAX_REMAP_BUBBLES
+    ? expandedLines
+    : [
+        ...expandedLines.slice(0, MAX_REMAP_BUBBLES - 1),
+        joinBubbleFragments(expandedLines.slice(MAX_REMAP_BUBBLES - 1)),
+      ];
+
+  if (lines.length === 0) {
+    const fallbackActions = [...new Set(origBeats.flatMap((b) => [...b.actions, ...b.anchors.flatMap((a) => a.actions)]))];
+    return {
+      beats: fallbackActions.length ? [{ actions: fallbackActions, text: '', anchors: [] }] : [],
+      spans: fallbackActions.length ? [{ scriptStart: 0, scriptEnd: 0 }] : [],
+    };
+  }
+
+  const outBeats: Beat[] = lines.map((line) => ({ actions: [], text: line, anchors: [] }));
+  const firstActions = origBeats[0]?.actions ?? [];
+  if (firstActions.length) outBeats[0]!.actions.push(...firstActions);
+
+  let origTotalLen = 0;
+  const collectedAnchors: Array<{ at: number; actions: string[] }> = [];
+  for (let i = 0; i < origBeats.length; i += 1) {
+    const b = origBeats[i]!;
+    if (i > 0 && b.actions.length > 0) {
+      collectedAnchors.push({ at: origTotalLen, actions: [...b.actions] });
+    }
+    for (const a of b.anchors) {
+      if (a.actions.length > 0) {
+        collectedAnchors.push({ at: origTotalLen + a.at, actions: [...a.actions] });
+      }
+    }
+    origTotalLen += b.text.length;
+  }
+
+  const totalNewLen = lines.reduce((sum, l) => sum + l.length, 0);
+  const bubbleRanges: Array<{ start: number; end: number }> = [];
+  let cursor = 0;
+  for (const l of lines) {
+    bubbleRanges.push({ start: cursor, end: cursor + l.length });
+    cursor += l.length;
+  }
+
+  for (const anchor of collectedAnchors) {
+    if (origTotalLen <= 0 || totalNewLen <= 0 || !Number.isFinite(anchor.at) || anchor.at < 0) {
+      for (const act of anchor.actions) {
+        if (!outBeats[0]!.actions.includes(act)) outBeats[0]!.actions.push(act);
+      }
+      continue;
+    }
+    const mappedGlobal = Math.max(0, Math.min(totalNewLen, Math.round((anchor.at / origTotalLen) * totalNewLen)));
+    let targetIdx = bubbleRanges.length - 1;
+    for (let idx = 0; idx < bubbleRanges.length; idx += 1) {
+      const r = bubbleRanges[idx]!;
+      if (mappedGlobal < r.end || (idx === bubbleRanges.length - 1 && mappedGlobal <= r.end)) {
+        targetIdx = idx;
+        break;
+      }
+    }
+    const range = bubbleRanges[targetIdx]!;
+    const localAt = Math.max(0, Math.min(outBeats[targetIdx]!.text.length, mappedGlobal - range.start));
+    if (localAt === 0) {
+      for (const act of anchor.actions) {
+        if (!outBeats[targetIdx]!.actions.includes(act)) outBeats[targetIdx]!.actions.push(act);
+      }
+    } else {
+      const existing = outBeats[targetIdx]!.anchors.find((a) => a.at === localAt);
+      if (existing) {
+        for (const act of anchor.actions) {
+          if (!existing.actions.includes(act)) existing.actions.push(act);
+        }
+      } else {
+        outBeats[targetIdx]!.anchors.push({ at: localAt, actions: [...anchor.actions] });
+      }
+    }
+  }
+
+  const spans: BeatSpan[] = [];
+  let spanOffset = 0;
+  for (const beat of outBeats) {
+    beat.anchors.sort((a, b) => a.at - b.at);
+    const start = spanOffset;
+    spanOffset += beat.text.length;
+    spans.push({ scriptStart: start, scriptEnd: spanOffset });
+  }
+  return { beats: outBeats, spans };
+}
+
+export const modelsDirFor = (root: string) => join(root, DESKTOP_PET_ID);

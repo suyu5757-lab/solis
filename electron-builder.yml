@@ -1,0 +1,38 @@
+# Packages build/app (assembled by scripts/pack.ts) into a macOS dmg and zip.
+appId: app.solis.desktop
+productName: Solis
+copyright: Copyright © 2026 Solis (based on Pal-AI-Lab Coopanion & Cortico, AGPL-3.0-or-later)
+electronVersion: 44.4.4
+electronLanguages: [zh-CN, en-US]
+directories:
+  app: build/app
+  output: dist
+# the Core child runs TypeScript sources through tsx and spawns esbuild, koffi, sherpa-onnx and pnpm: keep files unpacked
+asar: false
+npmRebuild: false
+nodeGypRebuild: false
+files:
+  - "**/*"
+publish:
+  provider: github
+  owner: suyu5757-lab
+  repo: solis
+mac:
+  electronLanguages: [zh_CN, en]
+  bundleVersion: "10017"
+  target:
+    - target: dmg
+    - target: zip
+  category: public.app-category.lifestyle
+  icon: app/icons/icon.png
+  identity: "-"
+  artifactName: Solis-${version}-mac-${arch}.${ext}
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  extendInfo:
+    LSUIElement: true
+    NSMicrophoneUsageDescription: Xi listens to you through the microphone. Speech is recognized on this Mac; recordings are not uploaded.
+    NSAudioCaptureUsageDescription: Xi listens to video audio in her own browser. Speech is recognized on this Mac; recordings are not uploaded.
+    NSAppleEventsUsageDescription: While using the computer for you, Xi uses this to bring the app you name to the front.
+dmg:
+  writeUpdateInfo: false

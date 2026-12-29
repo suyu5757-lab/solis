@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+scratch/
+*.log
+promo/assets/bgm.mp3
+packages/cortico-world-desktop-pet/scripts/speech-bank/.cache/
+
+.DS_Store
+packages/cortico-world-desktop-pet/host/bin/
+**/__pycache__/
+*.pyc
+undefined.aiff

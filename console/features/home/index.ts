@@ -1,0 +1,464 @@
+/**
+ * 「开始」: the app's home page. Everything the first minutes need on one page, top to bottom in
+ * the order it is needed: the model service and its key, then the pet, then the console's color
+ * scheme (features/schemes). The model card is one view:
+ * the service in use on the first row (with 「测试连接」), every other one on the second (in the order
+ * for the console's language; outside Chinese the services that take mainland China accounts only
+ * behind a More button); the picked one's model and key boxes are below, and 「保存并开始」 saves the
+ * key to that service's own endpoint on the platform for the language unless switched, tests it,
+ * makes the endpoint active and resumes the run. ChatGPT is signed in instead: its pick hides the model
+ * and key boxes, and the button opens the sign-in in the system browser (features/chatgpt), then
+ * connects the plan the same way. The link to other model services asks, in the
+ * normal mode, before it switches to the advanced mode, where the model pages are. 「我的桌宠」 shows
+ * a lightweight status card (avatar, display name, desktop state) with hide/show and habits actions. Voice
+ * input and computer use have their own pages (features/voice, features/cua); 「使用向导」 at the top
+ * has 曦 run its introduction again on the desktop (the app's Core holds it; this window steps aside
+ * for it). Saving and testing the key lives in model.ts. Every control calls an endpoint the rest of
+ * the console already uses. Styles are in home.css, which scripts/stage.ts adds to the console stylesheet.
+ */
+import { invokePanel } from '../../base/api.ts';
+import { LANGUAGE } from '../../base/language.ts';
+import type { Page, PageContext } from '../../base/page.ts';
+import { intro } from '../intro.ts';
+import { schemesCard } from '../schemes/index.ts';
+import { CHATGPT_TEXT, openInBrowser } from '../chatgpt/index.ts';
+import { cooText, signInReason } from 'cortico-provider-coo/src/strings.ts';
+import { readMode, requestMode } from '../mode.ts';
+import {
+  connectChatGPT, connectionVendor, connectVendor, consoleCall, defaultRegion, localized, readStatus, regionsOf, siteOf, testEndpoint, vendorEntry, VENDOR_ICONS, vendorName, vendorsFor,
+  type ConnectResult, type Protocol, type Region, type Status, type Vendor,
+} from './model.ts';
+import { S } from './strings.ts';
+
+const PET_PAGE = 'world:desktop-pet';
+const GO_VENDOR = 'opencode-go';
+type GoTier = 'off' | 'low' | 'high' | 'max';
+const GO_ORDER: readonly GoTier[] = ['off', 'low', 'high', 'max'];
+
+/** A row of OpenCode Go's catalogue as the endpoint's model route returns it. */
+interface GoModelRow {
+  id: string;
+  displayName?: string;
+  contextWindow?: number;
+  inputImages?: boolean;
+  protocol: Protocol | null;
+  tiers: Record<GoTier, boolean>;
+  effort: Partial<Record<GoTier, string | null>>;
+  defaultEffort?: string;
+}
+
+interface PetState { connected: boolean; onDesktop?: boolean; url: string | null }
+
+const DEFAULT_PET_NAME = '曦';
+
+const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+async function mount(ctx: PageContext): Promise<void> {
+  const { ui, root, signal } = ctx;
+  const opts = { signal };
+  root.classList.add('home');
+
+  /* ---------- heading ---------- */
+  const guide = ui.button(S.guide, { size: 'sm', onClick: () => { void invokePanel(PET_PAGE, 'pet', 'guide', [], opts).catch((err) => ui.toast(String(err instanceof Error ? err.message : err))); } });
+  guide.title = S.guideHint;
+  root.append(intro(ui, S.nav, { actions: [guide] }));
+
+  /* ---------- model ---------- */
+  // one view: the service in use on the first row with its test button, the others below it; a pick fills
+  // the model and key boxes under them, saved with 「保存并开始」
+  const model = ui.sheet({ title: S.modelTitle });
+  const modelMsg = ui.msgline('');
+  const call = consoleCall(signal);
+  const { shown, more } = vendorsFor(LANGUAGE);
+  const listed = [...shown, ...more];
+  /** The service the key box is for: picked on the rows of logos. */
+  let vendor: Vendor = shown[0]!;
+  /** Which of the service's platforms, for a service with one per region. */
+  let region: Region = defaultRegion(LANGUAGE);
+  /** OpenCode Go's catalogue, the chosen row's protocol, and the thinking level chosen for it. */
+  let goModels: GoModelRow[] = [];
+  let goProtocol: Protocol | undefined;
+  let goTier: GoTier = 'high';
+  const vendorButton = (mark: string, name: string) => {
+    const b = ui.h('button', 'home-vendor');
+    b.type = 'button';
+    const m = ui.h('span', 'home-vendormark');
+    // the marks are the provider package's own static SVGs
+    m.innerHTML = mark;
+    b.append(m, ui.h('span', null, name));
+    return b;
+  };
+  const vendorButtons = listed.map((v) => {
+    const b = vendorButton(VENDOR_ICONS[v.id] ?? '', vendorName(v, LANGUAGE));
+    b.addEventListener('click', () => pickVendor(v), opts);
+    return b;
+  });
+  const moreButton = ui.h('button', 'home-vendor', S.more);
+  moreButton.type = 'button';
+  let unfolded = !more.length;
+  moreButton.addEventListener('click', () => { unfolded = true; placeVendors(); }, opts);
+  /** The first row: the service in use (a button that picks it) or a line saying none is, and the test. */
+  const currentBox = ui.h('div', 'home-vendors home-current');
+  const test = ui.button(S.test, { size: 'sm' });
+  // the test's result right of its button; a long one wraps under its own first line
+  const testMsg = ui.msgline('');
+  testMsg.classList.add('home-testmsg');
+  /** The second row: every other service, the ones behind 「更多」 once unfolded. */
+  const otherBox = ui.h('div', 'home-vendors');
+  const picker = ui.h('div', 'home-picker');
+  picker.append(ui.h('span', 'home-pickerlabel', S.connectedLabel), currentBox, ui.h('span', 'home-pickerlabel', S.choicesLabel), otherBox);
+  const keyInput = ui.input({});
+  keyInput.type = 'password';
+  keyInput.autocomplete = 'off';
+  // any model name the service takes; the service's own suggestions drop down as it is typed
+  const modelInput = ui.input({});
+  modelInput.autocomplete = 'off';
+  modelInput.spellcheck = false;
+  const modelList = ui.h('datalist');
+  modelList.id = 'home-model-list';
+  modelInput.setAttribute('list', modelList.id);
+  const keyRow = ui.rowbar();
+  keyRow.classList.add('home-keyrow');
+  const save = ui.button(S.saveStart, { variant: 'primary' });
+  const keyField = ui.field(S.keyLabel(vendorName(vendor, LANGUAGE)), keyInput);
+  const modelField = ui.field(S.modelLabel, modelInput);
+  modelField.classList.add('home-modelfield');
+  keyRow.append(modelField, keyField, modelList, save);
+  // OpenCode Go reads its models at run time, so its model and thinking level are picked from that list
+  const goRow = ui.rowbar();
+  goRow.classList.add('home-keyrow', 'home-gorow');
+  const goModel = ui.select({ onChange: (value) => selectGoModel(value) });
+  goModel.setAttribute('aria-label', S.modelPick);
+  const goReasoning = ui.select({ onChange: (value) => { goTier = value as GoTier; } });
+  goReasoning.setAttribute('aria-label', S.reasoningLabel);
+  goReasoning.disabled = true;
+  const refreshGo = ui.button(S.refreshModels, { size: 'sm' });
+  const goMsg = ui.msgline('');
+  const goModelField = ui.field(S.modelPick, goModel);
+  const goReasoningField = ui.field(S.reasoningLabel, goReasoning);
+  goRow.append(goModelField, goReasoningField, refreshGo, goMsg);
+  goRow.hidden = true;
+  /** The active endpoint's service, platform and model, once the status is read. */
+  let active: { vendor: Vendor | null; region: Region | null; model: string } = { vendor: null, region: null, model: '' };
+  /** The active endpoint when it is none of the listed services (set up by hand on the Model page). */
+  let elsewhere: { title: string; model: string } | null = null;
+  /** The key box is for the endpoint in use, whose saved key an empty box keeps. */
+  const inUse = () => active.vendor === vendor && (active.region ?? region) === region;
+  const getKey = ui.h('a', 'home-link', '');
+  getKey.target = '_blank'; getKey.rel = 'noopener';
+  const regionLink = ui.h('a', 'home-link', '');
+  regionLink.href = '#';
+  // a ChatGPT plan's quota is the person's to watch
+  const quota = ui.h('p', 'home-note', CHATGPT_TEXT.quota);
+  regionLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    pickVendor(vendor, region === 'cn' ? 'intl' : 'cn');
+  }, opts);
+  /** Puts the service in use on the first row and the rest on the second; the picked one is lit. */
+  const placeVendors = () => {
+    const current = active.vendor;
+    const label = (v: Vendor) => (v === current && active.model ? `${vendorName(v, LANGUAGE)} · ${active.model}` : vendorName(v, LANGUAGE));
+    vendorButtons.forEach((b, i) => {
+      const v = listed[i]!;
+      const name = b.lastElementChild;
+      if (name) name.textContent = label(v);
+      b.classList.toggle('on', v === vendor);
+    });
+    if (current) currentBox.replaceChildren(vendorButtons[listed.indexOf(current)]!, test, testMsg);
+    else if (elsewhere) {
+      const b = vendorButton('', elsewhere.model ? `${elsewhere.title} · ${elsewhere.model}` : elsewhere.title);
+      b.classList.add('on');
+      b.disabled = true;
+      currentBox.replaceChildren(b, test, testMsg);
+    } else currentBox.replaceChildren(ui.h('span', 'home-none', S.notConnected));
+    const rest = listed.filter((v) => v !== current && (unfolded || !more.includes(v) || v === vendor));
+    otherBox.replaceChildren(...rest.map((v) => vendorButtons[listed.indexOf(v)]!), ...(unfolded ? [] : [moreButton]));
+  };
+  /** The tier a catalogue effort value belongs to, where the catalogue names one. */
+  const tierOfEffort = (effort: string | undefined): GoTier | undefined => {
+    if (!effort) return undefined;
+    if (effort === 'none') return 'off';
+    if (effort === 'low' || effort === 'minimal') return 'low';
+    if (effort === 'high' || effort === 'medium') return 'high';
+    if (effort === 'max' || effort === 'xhigh') return 'max';
+    return undefined;
+  };
+  /** Fills the model picker from the catalogue; a model whose API family is unknown stays visible but disabled. */
+  const paintGoModels = () => {
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = goModels.length ? S.modelPick : S.modelPickFirst;
+    const rows = goModels.map((model) => {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.displayName && model.displayName !== model.id ? `${model.displayName} · ${model.id}` : model.id;
+      option.disabled = !model.protocol;
+      return option;
+    });
+    goModel.replaceChildren(placeholder, ...rows);
+    const usable = goModels.filter((model) => model.protocol);
+    goModel.disabled = !usable.length;
+    if (!usable.length) {
+      goReasoning.replaceChildren();
+      goReasoning.disabled = true;
+      goProtocol = undefined;
+      return;
+    }
+    const wanted = (inUse() && active.model) || modelInput.value;
+    const chosen = usable.find((model) => model.id === wanted) ?? usable[0]!;
+    goModel.value = chosen.id;
+    selectGoModel(chosen.id);
+  };
+  /** Shows the chosen model's supported thinking levels; an unsupported level is disabled. */
+  const selectGoModel = (id: string) => {
+    const model = goModels.find((row) => row.id === id);
+    if (!model || !model.protocol) return;
+    goProtocol = model.protocol;
+    modelInput.value = model.id;
+    const labels = cooText(LANGUAGE).tiers;
+    const options = GO_ORDER.map((tier) => {
+      const option = document.createElement('option');
+      option.value = tier;
+      option.textContent = labels[tier];
+      option.disabled = model.tiers?.[tier] === false;
+      return option;
+    });
+    goReasoning.replaceChildren(...options);
+    goReasoning.disabled = false;
+    const preferred = [tierOfEffort(model.defaultEffort), 'high', 'max', 'low', 'off'].filter((tier): tier is GoTier => !!tier);
+    goTier = preferred.find((tier) => model.tiers?.[tier] !== false) ?? 'off';
+    goReasoning.value = goTier;
+  };
+  /** Reads the Go catalogue with the typed key, or the saved endpoint's key when the box is empty. */
+  const refreshGoModels = async () => {
+    if (vendor.id !== GO_VENDOR) return;
+    const key = keyInput.value.trim();
+    if (!key && !inUse()) {
+      goMsg.textContent = S.modelsNeedKey;
+      goMsg.classList.remove('bad');
+      return;
+    }
+    refreshGo.disabled = true;
+    goMsg.textContent = S.modelsFetching;
+    goMsg.classList.remove('bad');
+    try {
+      let entry: Record<string, unknown>;
+      try { entry = (await call<{ entry: Record<string, unknown> }>(`/api/providers/${GO_VENDOR}`)).entry; }
+      catch { entry = vendorEntry(vendor, modelInput.value || vendor.model, region) as unknown as Record<string, unknown>; }
+      const result = await call<{ models: GoModelRow[] }>(`/api/providers/${GO_VENDOR}/models`, { entry, ...(key ? { secretValue: key } : {}) });
+      goModels = Array.isArray(result.models) ? result.models.filter((model) => model && typeof model.id === 'string') : [];
+      goMsg.textContent = goModels.length ? S.modelsFetched(goModels.length) : S.modelsEmpty;
+      goMsg.classList.toggle('bad', !goModels.length);
+      paintGoModels();
+    } catch (err) {
+      goMsg.textContent = S.testFail(errText(err));
+      goMsg.classList.add('bad');
+    } finally {
+      refreshGo.disabled = false;
+    }
+  };
+  refreshGo.addEventListener('click', () => void refreshGoModels(), opts);
+  /** The service in use starts on its own platform, another one on the platform for the language. */
+  const pickVendor = (v: Vendor, r?: Region) => {
+    vendor = v;
+    region = r ?? (active.vendor === v ? active.region : null) ?? defaultRegion(LANGUAGE);
+    placeVendors();
+    keyInput.placeholder = inUse() ? S.keepKey : localized(v.keyHint, LANGUAGE);
+    modelInput.value = inUse() && active.model ? active.model : v.model;
+    modelList.replaceChildren(...[v.model, ...(v.models ?? [])].map((m) => Object.assign(document.createElement('option'), { value: m })));
+    const label = keyField.querySelector('.fieldlabel');
+    if (label) label.textContent = S.keyLabel(vendorName(v, LANGUAGE));
+    getKey.textContent = S.getKey(vendorName(v, LANGUAGE));
+    getKey.href = siteOf(v, region).keyUrl;
+    regionLink.hidden = !regionsOf(v).length;
+    regionLink.textContent = region === 'cn' ? S.toIntl : S.toCn;
+    // ChatGPT takes no key and picks its model from the plan's list once signed in; Go picks from its catalogue
+    const go = v.id === GO_VENDOR;
+    keyField.hidden = getKey.hidden = !!v.signIn;
+    modelField.hidden = !!v.signIn || go;
+    goRow.hidden = !go;
+    quota.hidden = !v.signIn;
+    save.textContent = v.signIn ? CHATGPT_TEXT.go : S.saveStart;
+    if (!go) return;
+    if (goModels.length) paintGoModels();
+    else {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = S.modelPickFirst;
+      goModel.replaceChildren(placeholder);
+      goModel.disabled = true;
+      goReasoning.replaceChildren();
+      goReasoning.disabled = true;
+      goMsg.textContent = inUse() || keyInput.value.trim() ? '' : S.modelsNeedKey;
+      goMsg.classList.remove('bad');
+      if (inUse() || keyInput.value.trim()) void refreshGoModels();
+    }
+  };
+  pickVendor(vendor);
+  const need = ui.h('p', 'home-note', S.modelNeed(vendorName(shown[0]!, LANGUAGE)));
+  // in the normal mode it asks before switching to the advanced mode, where the Model page is
+  const otherLink = ui.h('a', 'home-link', S.otherProvider);
+  otherLink.href = '#/providers';
+  otherLink.addEventListener('click', async (e) => {
+    if (readMode() === 'advanced') return;
+    e.preventDefault();
+    if (!await ui.confirm({ title: S.toAdvancedTitle, body: S.toAdvancedBody })) return;
+    requestMode('advanced');
+    ctx.router.navigate(['providers']);
+  }, opts);
+  const links = ui.rowbar();
+  links.classList.add('home-links');
+  links.append(getKey, regionLink, ui.h('span', 'grow'), otherLink);
+  model.body.append(need, picker, keyRow, goRow, quota, links, modelMsg);
+  root.append(model.el);
+
+  /* ---------- pet ---------- */
+  // Lightweight Xi status card without embedding the heavy /pet iframe (avoids Coo fallback & idle GPU cost)
+  const pet = ui.sheet({ title: S.petTitle });
+  const petPill = ui.pill('—', 'off');
+  pet.el.querySelector(':scope > h3')?.append(petPill);
+  const petCard = ui.h('div', 'home-petcard');
+  const petAvatar = ui.h('img', 'home-petavatar');
+  petAvatar.alt = DEFAULT_PET_NAME;
+  petAvatar.src = `/api/avatar?v=${Date.now()}`;
+  petAvatar.addEventListener('error', () => {
+    if (!petAvatar.dataset.fallback) {
+      petAvatar.dataset.fallback = '1';
+      petAvatar.src = './solis-icon.png';
+    }
+  }, opts);
+  const petMeta = ui.h('div', 'home-petmeta');
+  const petNameEl = ui.h('div', 'home-petname', DEFAULT_PET_NAME);
+  const petDescEl = ui.h('p', 'home-note home-petdesc', S.petOfflineDesc);
+  petMeta.append(petNameEl, petDescEl);
+  const petLine = ui.rowbar();
+  petLine.classList.add('home-petactions');
+  const hidePet = ui.button(S.hidePet, { size: 'sm' });
+  const showPet = ui.button(S.showPet, { size: 'sm' });
+  const habitsBtn = ui.button(S.petHabits, { size: 'sm', variant: 'primary' });
+  petLine.append(hidePet, showPet, habitsBtn);
+  petCard.append(petAvatar, petMeta, petLine);
+  pet.body.append(petCard);
+  root.append(pet.el);
+
+  /* ---------- behaviour ---------- */
+  let status: Status | null = null;
+  let vendorShown = false;
+
+  const renderStatus = (st: Status) => {
+    status = st;
+    const mc = st.modelConnection;
+    const ready = !!mc?.ready;
+    need.hidden = ready;
+    const at = ready && mc ? connectionVendor(mc) : null;
+    const current = at?.vendor ?? null;
+    active = { vendor: current, region: at?.region ?? null, model: mc?.model ?? '' };
+    elsewhere = ready && !current && mc ? { title: mc.moduleTitle, model: mc.model ?? '' } : null;
+    // the boxes start on the service in use, once
+    if (!vendorShown && current) { vendorShown = true; pickVendor(current); }
+    else placeVendors();
+  };
+
+  const refreshModel = async () => {
+    renderStatus(await readStatus(signal));
+  };
+
+  /** 「测试连接」 answers beside its button; saving answers under the boxes. */
+  const showTest = (r: ConnectResult, line = modelMsg) => {
+    line.textContent = r.ok ? S.testOk(r.ms) : S.testFail(r.why ?? '');
+    line.classList.toggle('bad', !r.ok);
+  };
+  const testing = (line = modelMsg) => {
+    line.textContent = S.testing;
+    line.classList.remove('bad');
+  };
+
+  save.addEventListener('click', async () => {
+    if (vendor.signIn) {
+      save.disabled = true;
+      modelMsg.textContent = CHATGPT_TEXT.waiting;
+      modelMsg.classList.remove('bad');
+      const r = await connectChatGPT(call, openInBrowser, { signal });
+      save.disabled = false;
+      if (signal.aborted) return;
+      showTest({ ...r, why: r.why && signInReason(r.why, LANGUAGE) });
+      if (r.ok) modelMsg.textContent = S.started;
+      await refreshModel();
+      return;
+    }
+    const key = keyInput.value.trim();
+    // only the endpoint in use has a key saved to keep
+    if (!key && !inUse()) { keyInput.focus(); return; }
+    const goSelected = vendor.id === GO_VENDOR ? goModels.find((model) => model.id === goModel.value) : undefined;
+    if (vendor.id === GO_VENDOR && (!goSelected || !goSelected.protocol || !goProtocol)) {
+      goMsg.textContent = S.modelPickFirst;
+      goMsg.classList.add('bad');
+      return;
+    }
+    const settings = goSelected ? {
+      protocol: goSelected.protocol!,
+      thinking: goTier !== 'off',
+      multimodal: goSelected.inputImages === true,
+      ...(goTier !== 'off' && goSelected.effort[goTier] ? { reasoningEffort: goSelected.effort[goTier]! } : {}),
+      ...(goSelected.contextWindow ? { contextWindow: goSelected.contextWindow } : {}),
+    } : {};
+    save.disabled = true;
+    try {
+      testing();
+      const r = await connectVendor(call, vendor, key, modelInput.value, region, settings);
+      keyInput.value = '';
+      showTest(r);
+      if (r.ok) modelMsg.textContent = S.started;
+      await refreshModel();
+    } catch (err) {
+      modelMsg.textContent = errText(err);
+      modelMsg.classList.add('bad');
+    } finally {
+      save.disabled = false;
+    }
+  });
+  test.addEventListener('click', async () => {
+    const name = status?.modelConnection?.name;
+    if (!name) return;
+    testing(testMsg);
+    showTest(await testEndpoint(call, name), testMsg);
+  });
+
+  /* pet */
+  let petState: PetState | null = null;
+  const refreshPet = async () => {
+    try {
+      petState = await invokePanel<PetState>(PET_PAGE, 'pet', 'state', [], opts);
+    } catch { petState = null; }
+    const onDesktop = petState?.onDesktop === true;
+    petPill.textContent = onDesktop ? S.petShown : S.petHidden;
+    petPill.className = `pill ${onDesktop ? 'on' : 'off'}`;
+    petDescEl.textContent = onDesktop ? S.petOnlineDesc : S.petOfflineDesc;
+    hidePet.disabled = !onDesktop;
+  };
+  const petCall = (method: string) => invokePanel(PET_PAGE, 'pet', method, [], opts).catch(() => null);
+  showPet.addEventListener('click', async () => {
+    // a hidden window comes back by opening it again
+    await petCall('closeWindow');
+    await petCall('openWindow');
+    setTimeout(() => void refreshPet(), 1500);
+  });
+  hidePet.addEventListener('click', async () => {
+    await petCall('hideWindow');
+    setTimeout(() => void refreshPet(), 400);
+  });
+  habitsBtn.addEventListener('click', () => ctx.router.navigate(['pet']));
+
+  /* ---------- color scheme ---------- */
+  root.append(schemesCard(ctx, S.schemeTitle));
+
+  await Promise.all([refreshModel(), refreshPet()]);
+  ctx.lifecycle.interval(() => { void refreshModel(); void refreshPet(); }, 2000);
+}
+
+export const homePage: Page = {
+  route: 'home',
+  label: S.nav,
+  icon: 'play',
+  mount,
+};
